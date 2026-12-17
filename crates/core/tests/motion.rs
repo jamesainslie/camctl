@@ -5,7 +5,7 @@
     reason = "clamped positions are exact by design, and the tick counts are small"
 )]
 
-use camctl_core::motion::{Fov, Limits, Motion, Rig, Speeds, Stick};
+use camctl_core::motion::{Fov, Limits, Motion, Rig, Speeds, Stick, mirror_offset};
 
 fn rig() -> Rig {
     Rig {
@@ -136,6 +136,30 @@ fn clicking_the_right_edge_turns_half_the_field_of_view() {
     // Half of the 67.2 deg horizontal field of view, to the right.
     assert!(close(pan, -33.6, 0.05), "pan {pan}");
     assert!(close(tilt, 0.0, 1e-9));
+}
+
+#[test]
+fn holding_right_on_a_mirrored_picture_turns_the_camera_left() {
+    let mut m = motion();
+    m.set_stick(
+        Stick {
+            right: 1.0,
+            ..Stick::default()
+        }
+        .mirrored(),
+    );
+    run(&mut m, 1.0);
+    // Left is positive pan on this camera.
+    let pan = m.rig().pan;
+    assert!(close(pan, 35.0, 1.5), "pan {pan}");
+}
+
+#[test]
+fn clicking_the_right_edge_of_a_mirrored_picture_turns_left() {
+    let mut m = motion();
+    let (x, y) = mirror_offset((0.5, 0.0));
+    let (pan, _) = m.aim_at(x, y, 16.0 / 9.0).unwrap();
+    assert!(close(pan, 33.6, 0.05), "pan {pan}");
 }
 
 #[test]

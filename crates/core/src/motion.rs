@@ -123,6 +123,19 @@ pub struct Stick {
     pub zoom_in: f64,
 }
 
+impl Stick {
+    /// The same input given on a mirrored picture: pushing towards the
+    /// right of the screen means the camera's left. Up and zoom are
+    /// unchanged.
+    #[must_use]
+    pub fn mirrored(self) -> Stick {
+        Stick {
+            right: -self.right,
+            ..self
+        }
+    }
+}
+
 /// New targets to send after a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Targets {
@@ -397,6 +410,14 @@ pub fn cover_offset(view: (f64, f64), frame: (f64, f64), point: (f64, f64)) -> O
         (point.0 - left) / shown_w - 0.5,
         (point.1 - top) / shown_h - 0.5,
     ))
+}
+
+/// Where an offset from [`cover_offset`] lies in the frame when the
+/// picture is drawn mirrored left to right: the same height, the other
+/// side.
+#[must_use]
+pub fn mirror_offset((x, y): (f64, f64)) -> (f64, f64) {
+    (-x, y)
 }
 
 /// Pixels a drag must travel before it moves the camera.

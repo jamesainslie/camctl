@@ -18,6 +18,7 @@ ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste, via gpui-component and gpui-pre-apple" },
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser, via gpui-pre's text stack" },
   { id = "RUSTSEC-2026-0206", reason = "rustybuzz, via gpui-pre's text stack" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono, via gpui-base, gpui-component, gpui-pre and gpui-pre-scheduler; no maintained release to move to" },
 ]
 
 [licenses]

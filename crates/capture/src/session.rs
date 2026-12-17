@@ -363,6 +363,8 @@ pub struct Session {
     capture: Retained<AVCaptureSession>,
     device: Device,
     output: Retained<AVCaptureVideoDataOutput>,
+    /// Whether frames arrive mirrored left to right, as a mirror shows you.
+    mirrored: bool,
     _sink: Retained<FrameSink>,
     queue: DispatchRetained<DispatchQueue>,
     shared: Arc<Shared>,
@@ -410,6 +412,7 @@ impl Session {
                     session.setSessionPreset(AVCaptureSessionPresetInputPriority);
                 }
             }
+            let mirrored = ok && mirror(&output);
             session.commitConfiguration();
             if !ok {
                 return Err(CaptureError::Session);
@@ -418,6 +421,7 @@ impl Session {
                 capture: session,
                 device: device.clone(),
                 output,
+                mirrored,
                 _sink: sink,
                 queue,
                 shared,
@@ -464,6 +468,13 @@ impl Session {
                 exception.map_or_else(|| "unknown exception".to_owned(), |e| e.to_string()),
             )),
         }
+    }
+
+    /// Whether frames arrive mirrored left to right. A camera whose
+    /// connection cannot mirror delivers them as the lens sees them.
+    #[must_use]
+    pub fn is_mirrored(&self) -> bool {
+        self.mirrored
     }
 
     /// Start streaming (asynchronously, on the capture queue).
@@ -542,6 +553,34 @@ impl Drop for Session {
         // and the shared state are released.
         self.queue.exec_sync(|| {});
     }
+}
+
+/// Ask `output`'s video connection for mirrored frames, so the preview
+/// shows the user as a mirror does. Returns whether frames will arrive
+/// mirrored.
+fn mirror(output: &AVCaptureVideoDataOutput) -> bool {
+    // SAFETY: plain property access on a live output and its connection.
+    let Some(connection) = (unsafe { output.connectionWithMediaType(video()) }) else {
+        return false;
+    };
+    // SAFETY: as above.
+    if !unsafe { connection.isVideoMirroringSupported() } {
+        return false;
+    }
+    // Setting `videoMirrored` throws (NSInvalidArgumentException) while
+    // the connection adjusts mirroring by itself, or cannot mirror; catch
+    // it rather than let it unwind into Rust. Either way, the answer is
+    // read back from the connection below.
+    let _ = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: mirroring is supported, and automatic adjustment is
+        // turned off before `videoMirrored` is set, as AVFoundation needs.
+        unsafe {
+            connection.setAutomaticallyAdjustsVideoMirroring(false);
+            connection.setVideoMirrored(true);
+        }
+    }));
+    // SAFETY: as above.
+    unsafe { connection.isVideoMirrored() }
 }
 
 /// 420f, Metal compatible: what GPUI's surface renderer requires.

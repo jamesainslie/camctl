@@ -129,6 +129,8 @@ Only one camctl runs at a time, whichever copy is launched: an installed app and
 
 Every input becomes either a held motion, which advances the camera smoothly while held, or a one-shot target.
 
+The preview is mirrored, as a mirror or a video call shows you, and every input works on the picture as you see it: right, on a key, the pad or a drag, brings what is on the right of the picture into view, and a click brings the clicked point to the centre. A camera whose frames cannot be mirrored is shown as its lens sees it, and the inputs follow that picture instead. Other apps using the camera still get its unmirrored stream.
+
 | Input | Action |
 |-------|--------|
 | Arrow keys, held | Pan at up to 45 degrees per second and tilt at up to 35 degrees per second, reaching full speed over 0.25 s |
@@ -142,7 +144,7 @@ Every input becomes either a held motion, which advances the camera smoothly whi
 
 Zoom units are the camera's own (0 to 100 on the Tiny 2 Lite). When several inputs are held, a drag takes precedence over a pad button, and a pad button over the keyboard. Held input is released when the window loses focus, so a missed key-up cannot leave the camera moving.
 
-The bar below the video holds the zoom slider, the current magnification (1.0x to 4.0x), and the pan and tilt angles in degrees. Pan is shown with positive to the right.
+The bar below the video holds the zoom slider, the current magnification (1.0x to 4.0x), and the pan and tilt angles in degrees. Pan is shown with positive towards the right of the picture.
 
 Drag and click aiming require a camera that reports absolute pan and tilt with a readable range. Zoom inputs and the slider require absolute zoom. The pad shows only the buttons the camera supports.
 
