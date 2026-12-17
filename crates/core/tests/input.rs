@@ -1,4 +1,4 @@
-use camctl_core::motion::{cover_offset, drag_stick};
+use camctl_core::motion::{Stick, cover_offset, drag_stick, mirror_offset};
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
@@ -49,4 +49,32 @@ fn small_drags_are_gentle_and_large_ones_saturate() {
 fn a_dead_zone_ignores_jitter() {
     let s = drag_stick(2.0, -2.0, 100.0);
     assert!(close(s.right, 0.0) && close(s.up, 0.0));
+}
+
+#[test]
+fn a_mirrored_stick_swaps_left_and_right_only() {
+    let s = Stick {
+        right: 0.5,
+        up: 0.25,
+        zoom_in: -1.0,
+    };
+    let m = s.mirrored();
+    assert!(close(m.right, -0.5) && close(m.up, 0.25) && close(m.zoom_in, -1.0));
+    assert_eq!(m.mirrored(), s, "mirroring twice changes nothing");
+}
+
+#[test]
+fn a_mirrored_offset_swaps_sides_at_the_same_height() {
+    let (x, y) = mirror_offset((0.3, -0.2));
+    assert!(close(x, -0.3) && close(y, -0.2));
+    let back = mirror_offset((x, y));
+    assert!(close(back.0, 0.3) && close(back.1, -0.2));
+}
+
+#[test]
+fn the_right_of_a_mirrored_picture_is_the_left_of_the_frame() {
+    let view = (800.0, 450.0);
+    let frame = (640.0, 360.0);
+    let (x, y) = mirror_offset(cover_offset(view, frame, (800.0, 225.0)).unwrap());
+    assert!(close(x, -0.5) && close(y, 0.0));
 }

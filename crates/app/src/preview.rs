@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use camctl_capture::policy::Want;
 use camctl_capture::{Authorization, Frame, Session};
 use camctl_core::health::{ControlHealth, Verdict, reconnect_delay};
-use camctl_core::motion::{Limits, Motion, Rig, Speeds, Stick, Targets, cover_offset, drag_stick};
+use camctl_core::motion::{
+    Limits, Motion, Rig, Speeds, Stick, Targets, cover_offset, drag_stick, mirror_offset,
+};
 use camctl_core::pose::Pose;
 use camctl_core::{ControlQueue, QueueEvent, quirks};
 use camctl_uvc::{CameraError, Control, ControlRange, TransportError, Value};
@@ -130,6 +132,9 @@ pub struct Preview {
     status: Status,
     device_name: SharedString,
     frame: Option<Frame>,
+    /// Whether the picture on screen is mirrored: set from the session
+    /// each shown frame came from, so input follows what the user sees.
+    mirrored: bool,
     session: Option<Session>,
     queue: Option<ControlQueue>,
     motion: Option<Motion>,
@@ -228,6 +233,13 @@ fn degrees(v: f64) -> String {
     format!("{}°", if rounded == 0.0 { 0.0 } else { rounded })
 }
 
+/// Pan in degrees for the readout, positive towards the right of the
+/// picture: the camera's right, or its left when the picture is mirrored.
+fn shown_pan(rig: &Rig, mirrored: bool) -> f64 {
+    let right = rig.pan * rig.pan_sign;
+    if mirrored { -right } else { right }
+}
+
 /// Where the camera points, to open it there next time: the rig while
 /// awake, or where it wakes to while asleep. `None` while camctl does not
 /// know (`pose_known`), or while the pose to keep is still on its way to
@@ -300,6 +312,7 @@ impl Preview {
             status: Status::Starting,
             device_name: "camctl".into(),
             frame: None,
+            mirrored: false,
             session: None,
             queue: None,
             motion: None,
@@ -497,6 +510,9 @@ impl Preview {
                     )),
                     Ok(None) => trace("keeping the current format"),
                     Err(e) => trace(&format!("format not set: {e}")),
+                }
+                if !session.is_mirrored() {
+                    trace("this camera cannot mirror; showing the lens's view");
                 }
                 self.session = Some(session);
                 self.status = Status::Starting;
@@ -923,6 +939,15 @@ impl Preview {
             return;
         };
         self.frame = Some(frame);
+        let mirrored = self.session.as_ref().is_some_and(Session::is_mirrored);
+        if mirrored != self.mirrored {
+            self.mirrored = mirrored;
+            // A held move keeps going the way it looks on the new picture.
+            let stick = self.held_stick();
+            if let Some(motion) = self.motion.as_mut() {
+                motion.set_stick(stick);
+            }
+        }
         if self.status != Status::Live {
             self.status = Status::Live;
             trace("first frame");
@@ -1283,9 +1308,20 @@ impl Preview {
         }
     }
 
-    /// Combine the held inputs into one stick: a drag wins, then a pad
-    /// button, then the keyboard.
+    /// The held inputs as one stick in camera terms. Input is given on the
+    /// picture, so on a mirrored picture right means the camera's left.
     fn held_stick(&self) -> Stick {
+        let stick = self.screen_stick();
+        if self.mirrored {
+            stick.mirrored()
+        } else {
+            stick
+        }
+    }
+
+    /// Combine the held inputs into one stick, in screen terms: a drag
+    /// wins, then a pad button, then the keyboard.
+    fn screen_stick(&self) -> Stick {
         if let Some(press) = self.press.filter(|p| p.dragging) {
             return press.stick;
         }
@@ -1438,8 +1474,13 @@ impl Preview {
             px_f64(position.x - bounds.origin.x),
             px_f64(position.y - bounds.origin.y),
         );
-        let Some((x, y)) = cover_offset(view, (fw, fh), point) else {
+        let Some(offset) = cover_offset(view, (fw, fh), point) else {
             return;
+        };
+        let (x, y) = if self.mirrored {
+            mirror_offset(offset)
+        } else {
+            offset
         };
         let Some(motion) = self.motion.as_mut() else {
             return;
@@ -2003,7 +2044,7 @@ impl Render for Preview {
                 .when(self.can_aim, |this| {
                     this.child(format!(
                         "{}  {}",
-                        degrees(r.pan * r.pan_sign),
+                        degrees(shown_pan(&r, self.mirrored)),
                         degrees(r.tilt)
                     ))
                 })
@@ -2048,7 +2089,7 @@ impl Render for Preview {
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, Pose, Rig, Sleep, degrees, pose_to_keep};
+    use super::{Limits, Pose, Rig, Sleep, degrees, pose_to_keep, shown_pan};
 
     fn rig() -> Rig {
         Rig {
@@ -2103,6 +2144,14 @@ mod tests {
         for (sleep, known, rig) in cases {
             assert_eq!(pose_to_keep(sleep, known, rig.as_ref()), None, "{sleep:?}");
         }
+    }
+
+    #[test]
+    fn pan_shows_positive_towards_the_right_of_the_picture() {
+        // Camera sign -1: pan -12 is 12 degrees to the camera's right,
+        // which a mirrored picture shows on its left.
+        assert_eq!(degrees(shown_pan(&rig(), false)), "12°");
+        assert_eq!(degrees(shown_pan(&rig(), true)), "-12°");
     }
 
     #[test]

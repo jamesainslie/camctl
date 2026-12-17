@@ -9,6 +9,16 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The preview is mirrored, as a mirror or a video call shows you, so
+  raising your right hand raises the hand on the right of the picture.
+  Keys, the pad, drags and clicks follow the mirrored picture: pressing
+  right, dragging right or clicking the right of the picture still
+  brings what is on the right of the screen into view. A camera that
+  cannot mirror its frames is shown as its lens sees it, with controls
+  to match.
+
 ## [0.1.3] - 2026-10-29
 
 ### Added
