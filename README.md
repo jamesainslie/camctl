@@ -285,9 +285,9 @@ open dist/camctl.app
 |----------|---------|-------------|
 | `CAMCTL_JOBS` | `3` | `cargo build -j` parallelism |
 | `CAMCTL_BUNDLE_DIR` | `dist` | Directory that receives `camctl.app` |
-| `CAMCTL_SIGN_IDENTITY` | `Apple Development`, or ad hoc when the keychain has no such certificate | `codesign` identity. `-` signs ad hoc without the warning |
+| `CAMCTL_SIGN_IDENTITY` | `Apple Development`, or for a debug build ad hoc when the keychain has no such certificate | `codesign` identity. `-` signs ad hoc without the warning |
 
-Without an Apple Development certificate in the keychain, as on a fresh machine, the script signs ad hoc and warns that macOS will ask for camera access again after every build. Set `CAMCTL_SIGN_IDENTITY=-` to choose ad hoc signing and silence the warning. If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
+Without an Apple Development certificate in the keychain, as on a fresh machine, a debug build is signed ad hoc with a warning that macOS will ask for camera access again after every build. A release build is never signed ad hoc by default: it fails in `codesign`, and `cargo xtask dist` refuses to start without a signing identity. Set `CAMCTL_SIGN_IDENTITY=-` to choose ad hoc signing and silence the warning. If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
 
 The app must run as a bundle because macOS grants camera access per signed app bundle, and the request must come from an app whose `Info.plist` carries `NSCameraUsageDescription`, the text shown in the permission prompt. The bundle also sets `LSUIElement`, which keeps the app out of the Dock. macOS remembers the grant by the app's code signature. A stable identity such as an Apple Development certificate keeps the grant across rebuilds; an ad hoc signature changes with every build, so macOS would ask again each time.
 
@@ -372,7 +372,7 @@ When the camera refuses a write, camctl says why when it can: ``focus is under a
 
 ### JSON
 
-`--json` prints JSON from `list`, `controls`, `formats`, `get` and `point` with no arguments. Control values are strings in the form `set` takes, or `null` when the camera does not report them.
+`--json` prints JSON from `list`, `controls`, `formats`, `get`, `set` and `point`. Any other command, and `set --for`, refuses it with a usage error (exit 2). Control values are strings in the form `set` takes, or `null` when the camera does not report them.
 
 | Command | Shape |
 |---------|-------|
@@ -380,7 +380,8 @@ When the camera refuses a write, camctl says why when it can: ``focus is under a
 | `controls` | `[{"key", "name", "value", "min", "max", "step", "default", "error"}]` |
 | `get` | `{"key", "name", "value", "min", "max", "step", "default", "error"}` |
 | `formats` | `[{"format", "width", "height", "fps"}]` |
-| `point` | `{"right", "up", "zoom"}`, numbers or `null` |
+| `set` | The `get` object for the value read back. `"error"` says why the read-back failed |
+| `point` | `{"right", "up", "zoom"}`, numbers or `null`: where the camera points, or with `RIGHT UP` the aim sent |
 
 ### Exit status
 
@@ -422,7 +423,7 @@ camctl completions fish > ~/.config/fish/completions/camctl.fish
 
 | Crate | Responsibility |
 |-------|----------------|
-| `crates/uvc` (`camctl-uvc`) | UVC descriptor parsing, the control catalogue, wire encoding of values, and `Camera`, which drives controls through a `Transport` trait. No I/O |
+| `crates/uvc` (`camctl-uvc`) | UVC descriptor parsing, the control catalogue, wire encoding of values, `UsbIdentity` (a camera's USB location and IDs), and `Camera`, which drives controls through a `Transport` trait. No I/O |
 | `crates/usb` (`camctl-usb`) | `Transport` over nusb (IOKit): finds devices with a UVC video control interface and sends class requests on the default control pipe, 500 ms timeout |
 | `crates/capture` (`camctl-capture`) | AVFoundation devices, camera permission, the stream format policy, and a capture session that keeps only the newest frame |
 | `crates/core` (`camctl-core`) | UI-independent logic: the motion model, including the sleep aim, the remembered pose's text form, the per-camera quirks table, `ControlQueue` and the control-link health check |
@@ -481,7 +482,7 @@ runs the same tasks locally and in CI:
 | `cargo xtask release` | Changelog-driven release preparation: derive the version, cut the changelog, set the version, commit |
 | `cargo xtask tag [--push]` | Tag `main` after a release PR merges: fetches, requires a clean HEAD equal to `origin/main`, and with `--push` pushes the tag |
 | `cargo xtask verify-tag TAG` | Fails unless the tag matches `Cargo.toml` and the changelog (the release workflow runs it) |
-| `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/` |
+| `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/`. Refuses to start without a signing identity (`CAMCTL_SIGN_IDENTITY`, not `-`, or an Apple Development certificate) |
 | `cargo xtask homebrew --tap DIR [--sums FILE]` | Write the Homebrew cask and formula for the current version into a clone of yaklabco/homebrew-tap, from `dist/SHA256SUMS` by default |
 | `cargo xtask notes [VERSION]` | Print a version's release notes from the changelog |
 | `cargo xtask version` | Print the workspace version |

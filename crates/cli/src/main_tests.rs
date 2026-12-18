@@ -161,6 +161,44 @@ fn json_is_global() {
 }
 
 #[test]
+fn json_is_taken_by_the_commands_that_print_it() {
+    for args in [
+        &["--json", "list"][..],
+        &["--json", "controls"],
+        &["--json", "formats"],
+        &["--json", "get", "zoom"],
+        &["--json", "set", "zoom", "40"],
+        &["--json", "set", "zoom", "--by", "-5"],
+        &["--json", "point"],
+        &["--json", "point", "10", "5"],
+        &["home"],
+        &["set", "zoom-move", "1,3", "--for", "1s"],
+    ] {
+        check_json(&parse(args)).unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+    }
+}
+
+#[test]
+fn json_is_a_usage_error_where_there_is_nothing_to_print() {
+    for args in [
+        &["--json", "home"][..],
+        &["--json", "sleep"],
+        &["--json", "wake"],
+        &["--json", "set", "zoom-move", "1,3", "--for", "1s"],
+        &["--json", "completions", "zsh"],
+        &["--json", "dump-descriptor"],
+    ] {
+        let err = check_json(&parse(args)).expect_err("--json should be refused");
+        assert_eq!(exit_for(&err), Exit::Usage, "{args:?}");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("--json applies only to list, controls, formats, get, set and point"),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+#[test]
 fn completions_and_dump_descriptor_are_commands() {
     assert!(matches!(
         parse(&["completions", "zsh"]).command,
@@ -187,6 +225,8 @@ fn help_documents_exit_codes_selection_and_directions() {
         "degrees right and up",
         "camera's own",
         "\"vendor_id\"",
+        "  set       the `get` object",
+        "  point     {\"right\", \"up\", \"zoom\"}",
     ] {
         assert!(help.contains(want), "{want:?} is not in:\n{help}");
     }
@@ -476,6 +516,38 @@ fn formats_json_lists_frames() {
 }
 
 #[test]
+fn set_json_prints_the_value_read_back() {
+    let fake = Fake::default().zoom(40, 0, 100);
+    assert_eq!(ok(&fake, &["set", "zoom", "50"]), "zoom = 40\n");
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(&fake, &["--json", "set", "zoom", "50"])).unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "key": "zoom",
+            "name": "Zoom",
+            "value": "40",
+            "min": "0",
+            "max": "100",
+            "step": "1",
+            "default": null,
+            "error": null,
+        })
+    );
+}
+
+#[test]
+fn set_json_reports_a_read_back_that_failed() {
+    let fake = Fake::default();
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(&fake, &["--json", "set", "focus", "10"])).unwrap();
+    assert_eq!(json["key"], "focus");
+    assert_eq!(json["value"], serde_json::Value::Null);
+    assert!(json["error"].is_string(), "{json}");
+    assert_eq!(fake.sets().len(), 1);
+}
+
+#[test]
 fn set_refuses_a_value_outside_the_range_before_sending() {
     let fake = Fake::default().zoom(40, 0, 100);
     let (exit, text) = fails(&fake, &["set", "zoom", "150"]);
@@ -604,6 +676,25 @@ fn what_point_prints_point_takes() {
     assert_eq!(words[0], "right");
     ok(&fake, &["point", words[1], words[3]]);
     assert_eq!(fake.sets(), [(PAN_TILT, pan_tilt(10.0, -5.5))]);
+}
+
+#[test]
+fn point_json_prints_the_aim_it_sent() {
+    let fake = Fake::default().zoom(40, 0, 100).pan_tilt(10.0, 80.0);
+    assert_eq!(ok(&fake, &["point", "10", "5"]), "");
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(&fake, &["--json", "point", "10", "5"])).unwrap();
+    assert_eq!(json, json!({ "right": 10, "up": 5, "zoom": 40 }));
+    // With --by, the aim after stopping at the ends of the range.
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(&fake, &["--json", "point", "--by", "5", "20"])).unwrap();
+    assert_eq!(json, json!({ "right": -5, "up": 90, "zoom": 40 }));
+    // A camera without zoom prints a null zoom.
+    let no_zoom = Fake::default().pan_tilt(0.0, 0.0);
+    let ran = run_with(&no_zoom, PLAIN, &["--json", "point", "10", "5"], None, true);
+    ran.result.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(json, json!({ "right": 10, "up": 5, "zoom": null }));
 }
 
 #[test]

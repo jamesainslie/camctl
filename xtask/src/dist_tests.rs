@@ -100,3 +100,45 @@ fn the_app_task_builds_debug_unless_asked_for_release() {
     assert_eq!(bundle_profile(false), "debug");
     assert_eq!(bundle_profile(true), "release");
 }
+
+const KEYCHAIN_WITH_DEVELOPMENT: &str = r#"  1) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: Name (TEAMID)"
+     1 valid identities found
+"#;
+
+#[test]
+fn a_release_signs_with_the_identity_it_is_given() {
+    let id = "Developer ID Application: Name (TEAMID)";
+    assert_eq!(release_identity(Some(id.to_owned()), "").unwrap(), id);
+    assert_eq!(
+        release_identity(Some(id.to_owned()), KEYCHAIN_WITH_DEVELOPMENT).unwrap(),
+        id
+    );
+}
+
+#[test]
+fn a_release_falls_back_to_the_keychain_development_identity() {
+    assert_eq!(
+        release_identity(None, KEYCHAIN_WITH_DEVELOPMENT).unwrap(),
+        "Apple Development"
+    );
+    assert_eq!(
+        release_identity(Some(String::new()), KEYCHAIN_WITH_DEVELOPMENT).unwrap(),
+        "Apple Development"
+    );
+}
+
+#[test]
+fn a_release_refuses_to_sign_ad_hoc() {
+    let none = "     0 valid identities found\n";
+    for (set, keychain) in [
+        (None, none),
+        (Some(String::new()), none),
+        (Some("-".to_owned()), none),
+        (Some("-".to_owned()), KEYCHAIN_WITH_DEVELOPMENT),
+    ] {
+        let err = release_identity(set.clone(), keychain)
+            .expect_err("an ad-hoc release must be refused")
+            .to_string();
+        assert!(err.contains("CAMCTL_SIGN_IDENTITY"), "{set:?}: {err}");
+    }
+}

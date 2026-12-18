@@ -188,10 +188,14 @@ pub struct SetRequest {
 /// and held inside the range. A move with a duration is stopped after
 /// it: `hold` waits, returning false when Ctrl-C cut the wait short. A
 /// refused write is explained (see [`explain::refused_write`]); `selector`
-/// is the `--camera` argument to repeat in the suggested command.
+/// is the `--camera` argument to repeat in the suggested command. After a
+/// write that is not a timed move, prints the value read back: as text
+/// `KEY = VALUE`, or with `json` the object [`control_json`] describes,
+/// whose `error` says why a read-back failed.
 pub fn set<T: Transport>(
     cam: &Camera<T>,
     request: &SetRequest,
+    json: bool,
     selector: Option<&str>,
     hold: &mut dyn FnMut(Duration) -> bool,
     out: &mut dyn Write,
@@ -231,9 +235,18 @@ pub fn set<T: Transport>(
     }
     // The write succeeded; a read-back that fails (relative controls
     // often cannot be read) is worth a note, not a failure.
-    match cam.get(c) {
-        Ok(v) => writeln!(out, "{key} = {}", format(c, &v))?,
-        Err(e) => eprintln!("{key}: set (read-back unavailable: {e:#})"),
+    match (cam.get(c), json) {
+        (Ok(v), false) => writeln!(out, "{key} = {}", format(c, &v))?,
+        (Err(e), false) => eprintln!("{key}: set (read-back unavailable: {e:#})"),
+        (read, true) => {
+            let read = read.map_err(|e| format!("{:#}", anyhow::Error::from(e)));
+            let range = cam.range(c).ok();
+            writeln!(
+                out,
+                "{}",
+                control_json(c, read.as_ref().ok(), range.as_ref(), read.as_ref().err())
+            )?;
+        }
     }
     Ok(())
 }
@@ -284,15 +297,7 @@ pub fn aim<T: Transport>(
     let up = probed.aim.map(|a| degrees(a.tilt));
     let zoom = probed.zoom.map(|z| degrees(z.zoom));
     if json {
-        let number = |text: &Option<String>| {
-            text.as_deref()
-                .and_then(|t| t.parse::<serde_json::Number>().ok())
-        };
-        writeln!(
-            out,
-            "{}",
-            json!({ "right": number(&right), "up": number(&up), "zoom": number(&zoom) })
-        )?;
+        writeln!(out, "{}", aim_json(right, up, zoom))?;
     } else {
         let mut parts = Vec::new();
         if let (Some(right), Some(up)) = (right, up) {
@@ -309,15 +314,19 @@ pub fn aim<T: Transport>(
 /// `point RIGHT UP`: aim the camera, in degrees right and up from centre
 /// whatever its own pan sign. With `by`, turn by that much from where it
 /// points, stopping at the ends of its range; without, refuse an aim
-/// outside the range.
+/// outside the range. With `json`, prints the aim sent and the zoom, in
+/// the shape [`aim`] prints; without, prints nothing.
 pub fn point<T: Transport>(
     cam: &Camera<T>,
     quirks: CameraQuirks,
     (right, up): (f64, f64),
     by: bool,
+    json: bool,
     pause: Pause<'_>,
+    out: &mut dyn Write,
 ) -> Result<()> {
-    let Some(aim) = probed(cam, pause)?.aim else {
+    let probed = probed(cam, pause)?;
+    let Some(aim) = probed.aim else {
         return Err(exit::rejected(
             "this camera cannot aim, or does not report how far it pans and tilts",
         ));
@@ -355,7 +364,22 @@ pub fn point<T: Transport>(
         Control::PanTiltAbsolute,
         Value::pan_tilt_from_degrees(pan, tilt)?,
     )?;
+    if json {
+        let zoom = probed.zoom.map(|z| degrees(z.zoom));
+        writeln!(
+            out,
+            "{}",
+            aim_json(Some(degrees(pan * sign)), Some(degrees(tilt)), zoom)
+        )?;
+    }
     Ok(())
+}
+
+/// An aim as JSON, `{"right", "up", "zoom"}`: each number as printed in
+/// text, or null when the camera lacks it.
+fn aim_json(right: Option<String>, up: Option<String>, zoom: Option<String>) -> serde_json::Value {
+    let number = |text: Option<String>| text.and_then(|t| t.parse::<serde_json::Number>().ok());
+    json!({ "right": number(right), "up": number(up), "zoom": number(zoom) })
 }
 
 /// `home`: centre the camera and zoom all the way out.

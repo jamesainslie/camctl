@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
-use camctl_core::identity::UsbIdentity;
+use camctl_uvc::UsbIdentity;
 use dispatch2::{DispatchObject, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};

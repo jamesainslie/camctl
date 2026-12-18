@@ -2,8 +2,8 @@
 //! backed 420f `CVPixelBuffer`s, the format GPUI's `surface` element draws
 //! without copying.
 //!
-//! Which camera to show, and a USB camera's identity, are pure policy and
-//! live in `camctl_core::selection` and `camctl_core::identity`.
+//! Which camera to show is pure policy, in `camctl_core::selection`; a USB
+//! camera's identity is plain data, `camctl_uvc::UsbIdentity`.
 
 #![warn(missing_docs)]
 
