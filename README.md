@@ -609,7 +609,10 @@ shell, and before a release.
 Before running it:
 
 - Plug in the Tiny 2 Lite. The checks use the first camera with VID:PID
-  `3564:fef9`; set `CAMCTL_HW_CAMERA` to a `-c` selector to check another.
+  `3564:fef9`, named by its USB location so a second Tiny 2 Lite does not
+  make the choice ambiguous. Set `CAMCTL_HW_CAMERA` to a `-c` selector to
+  check another; it is read by camctl's rules, so a selector that matches
+  several cameras is refused.
 - Install camctl.app, or build and open one with `cargo xtask app --run`.
 - Show the preview. A sleeping Tiny 2 Lite ignores pan and tilt until an
   app opens its video, so the movement checks need the preview open. The
@@ -618,15 +621,23 @@ Before running it:
 It runs two tiers, then writes the report:
 
 1. The CLI tier runs
-   `cargo test -p camctl-cli --test hardware -- --ignored --test-threads=1`.
+   `cargo test -p camctl-cli --test hardware -- --ignored --test-threads=1 --show-output`.
    The tests in `crates/cli/tests/hardware.rs` are ignored by a normal
    `cargo test`. They drive the built `camctl` binary, and xtask records
-   each one's result from the test output.
+   each one's result from the test output: a test that printed an
+   `hw-skip:` line counts as skipped, and `hw-note:` lines become its
+   evidence. xtask sets `CAMCTL_HW_SNAPSHOT` to
+   `hardware-snapshot.json` in cargo's target directory, where the tests
+   keep the camera's starting state. If the run fails or Ctrl-C stops it
+   and that file is still there, xtask runs the `restore_from_snapshot`
+   test to put the camera back, and the report says how that went.
 2. The app tier walks you through the app. Each step says what to do and
    what to expect, and xtask gathers evidence as it goes: new lines in
    `~/Library/Logs/camctl/camctl.log`, the camera's position read with
    `camctl point`, whether camctl.app runs, and its idle wakeups sampled
-   with `top` while the preview is hidden. A step passes by itself when
+   with `top` while the preview is hidden. `top` undercounts wakeups on a
+   busy Mac, so when the 1-minute load average is over a quarter of the
+   cores, the wakeup step is left to you. A step passes by itself when
    its evidence settles it. Otherwise xtask shows the evidence and asks:
    `p` pass, `f` fail, `s` skip or `q` quit. Steps that need the same
    setup run together (unplugging the camera, a second camera, VoiceOver,

@@ -2,10 +2,11 @@
 //! cargo with the job limit, pinned tools, and named steps that report how
 //! long they took.
 
-use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
+use std::fmt::{self, Write as _};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -130,41 +131,133 @@ pub fn cargo_build(args: &[&str], bin: &str) -> Result<PathBuf> {
         .with_context(|| format!("cargo built no executable named {bin}"))
 }
 
-/// Run cargo with `args` and the job limit, echoing its standard output
-/// as it arrives (libtest prints a test's name before it runs) and
-/// returning it with the exit status, success or not. Standard error
-/// goes straight to the terminal.
-pub fn cargo_tee(args: &[&str]) -> Result<(ExitStatus, String)> {
+/// Run cargo with `args`, the job limit and `envs` added to its
+/// environment, echoing its standard output as it arrives (libtest prints
+/// a test's name before it runs) and returning it with the exit status,
+/// success or not. Standard error goes straight to the terminal.
+pub fn cargo_tee(args: &[&str], envs: &[(&str, &str)]) -> Result<(ExitStatus, String)> {
     let all = with_jobs(args);
-    eprintln!("$ cargo {}", all.join(" "));
+    let mut shown = String::new();
+    for (k, v) in envs {
+        write!(shown, "{k}='{v}' ")?;
+    }
+    eprintln!("$ {shown}cargo {}", all.join(" "));
     let mut child = Command::new("cargo")
         .args(&all)
+        .envs(envs.iter().copied())
         .current_dir(root())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .context("could not run cargo")?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("cargo's output was not piped")?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let status = finish(&mut child, Err(io::Error::other("it was not piped")))?;
+        bail!("cargo's output was not piped ({status})");
+    };
     let mut captured = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let mut terminal = std::io::stdout();
-    loop {
-        let n = stdout
-            .read(&mut chunk)
-            .context("could not read cargo's output")?;
-        if n == 0 {
-            break;
-        }
-        captured.extend_from_slice(&chunk[..n]);
-        // Echoing is for the tester's benefit; the capture is what counts.
-        let _ = terminal.write_all(&chunk[..n]);
-        let _ = terminal.flush();
-    }
-    let status = child.wait().context("could not wait for cargo")?;
+    let read = tee(&mut stdout, &mut io::stdout(), &mut captured);
+    drop(stdout);
+    let status = finish(&mut child, read)?;
     Ok((status, String::from_utf8_lossy(&captured).into_owned()))
+}
+
+/// Copy `from` to `echo` and `captured` until it ends. Echoing is for
+/// the tester's benefit, so its errors are ignored; the capture is what
+/// counts.
+fn tee(from: &mut dyn Read, echo: &mut dyn Write, captured: &mut Vec<u8>) -> io::Result<()> {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = match from.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        captured.extend_from_slice(&chunk[..n]);
+        let _ = echo.write_all(&chunk[..n]);
+        let _ = echo.flush();
+    }
+}
+
+/// Wait for `child` once its output has been `read`. When reading failed,
+/// kill it first, so it never runs on unwatched or stays unreaped.
+fn finish(child: &mut Child, read: io::Result<()>) -> Result<ExitStatus> {
+    if let Err(e) = read {
+        // Killing fails only when it has already exited; the wait reaps
+        // it either way, and the read error is the one worth reporting.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e).context("could not read cargo's output");
+    }
+    child.wait().context("could not wait for cargo")
+}
+
+/// Set by [`on_interrupt`] while [`Interrupts`] is held.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The SIGINT handler: it only stores to a lock-free atomic, which is
+/// async-signal-safe.
+extern "C" fn on_interrupt(_signal: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// SIGINT (Ctrl-C) caught instead of fatal while this is held, so xtask
+/// outlives a run it started and can clean up after it. Children started
+/// meanwhile still get SIGINT at its default, because `exec` resets a
+/// caught signal, so Ctrl-C stops them as before. Dropping it puts the
+/// previous disposition back.
+pub struct Interrupts {
+    previous: libc::sigaction,
+}
+
+impl fmt::Debug for Interrupts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Interrupts").finish_non_exhaustive()
+    }
+}
+
+impl Interrupts {
+    /// Catch SIGINT until dropped.
+    pub fn catch() -> Result<Self> {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        // SAFETY: `sigaction` is a plain C struct, for which all zeroes
+        // (no handler, an empty mask, no flags) is a valid value.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // Reads and waits carry on after the handler rather than failing.
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: as above.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers are to live, initialised `sigaction`
+        // values, and the handler is async-signal-safe.
+        if unsafe { libc::sigaction(libc::SIGINT, &raw const action, &raw mut previous) } != 0 {
+            return Err(io::Error::last_os_error()).context("could not catch SIGINT");
+        }
+        Ok(Self { previous })
+    }
+
+    /// Whether SIGINT came since [`Interrupts::catch`].
+    #[must_use]
+    #[expect(
+        clippy::unused_self,
+        reason = "asking the guard ties the answer to the time it is held"
+    )]
+    pub fn seen(&self) -> bool {
+        INTERRUPTED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        // SAFETY: `previous` is the disposition `sigaction` filled in when
+        // this was made; a null pointer asks for no copy of the current one.
+        let restored = unsafe {
+            libc::sigaction(libc::SIGINT, &raw const self.previous, std::ptr::null_mut())
+        };
+        if restored != 0 {
+            eprintln!("could not restore SIGINT: {}", io::Error::last_os_error());
+        }
+    }
 }
 
 /// Cargo's target directory, as cargo itself resolves it.

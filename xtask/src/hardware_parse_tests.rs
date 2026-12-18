@@ -87,6 +87,113 @@ fn no_tests_means_no_results() {
     assert!(libtest("error: could not compile `camctl-cli`\n").is_empty());
 }
 
+/// libtest's output with `--show-output`: the captured output of passing
+/// tests follows the results, in a `successes:` section.
+const SHOWN: &str = "
+running 4 tests
+test list_finds_the_tiny ... ok
+test two_cameras_pick_apart ... ok
+test zoom_moves ... FAILED
+test quiet ... ok
+
+successes:
+
+---- list_finds_the_tiny stdout ----
+hw-note: camctl list took 0.4 s
+some other line
+hw-note: 1 camera listed
+
+---- two_cameras_pick_apart stdout ----
+hw-note: one camera connected
+hw-skip: needs a second camera
+
+successes:
+    list_finds_the_tiny
+    quiet
+    two_cameras_pick_apart
+
+failures:
+
+---- zoom_moves stdout ----
+hw-note: zoom read 0
+thread 'zoom_moves' panicked at crates/cli/tests/hardware.rs:9:5:
+zoom never moved
+
+failures:
+    zoom_moves
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.10s
+";
+
+#[test]
+fn a_passing_test_that_said_hw_skip_is_skipped() {
+    let runs = libtest(SHOWN);
+    let pick = &runs[1];
+    assert_eq!(pick.name, "two_cameras_pick_apart");
+    assert_eq!(pick.result, TestResult::Skipped);
+    assert_eq!(
+        pick.detail, "needs a second camera\none camera connected",
+        "the reason first, then the notes"
+    );
+}
+
+#[test]
+fn a_passing_test_keeps_its_notes_as_evidence() {
+    let runs = libtest(SHOWN);
+    assert_eq!(runs[0].result, TestResult::Passed);
+    assert_eq!(runs[0].detail, "camctl list took 0.4 s\n1 camera listed");
+    assert_eq!(runs[3].name, "quiet");
+    assert_eq!(runs[3].result, TestResult::Passed);
+    assert!(runs[3].detail.is_empty());
+}
+
+#[test]
+fn shown_output_adds_no_results_of_its_own() {
+    let runs = libtest(SHOWN);
+    let names: Vec<&str> = runs.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "list_finds_the_tiny",
+            "two_cameras_pick_apart",
+            "zoom_moves",
+            "quiet"
+        ]
+    );
+    let failed = &runs[2];
+    assert_eq!(failed.result, TestResult::Failed);
+    assert!(
+        failed.detail.contains("zoom never moved"),
+        "{}",
+        failed.detail
+    );
+    assert!(!failed.detail.contains("list_finds"), "{}", failed.detail);
+}
+
+#[test]
+fn a_test_line_inside_captured_output_is_not_a_result() {
+    let out = "running 1 test\ntest real ... ok\n\nsuccesses:\n\n---- real stdout ----\nrunning camctl point\ntest fake ... ok\n\nsuccesses:\n    real\n";
+    let runs = libtest(out);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].name, "real");
+}
+
+#[test]
+fn a_skip_in_a_failed_test_does_not_hide_the_failure() {
+    let out = "running 1 test\ntest broke ... FAILED\n\nfailures:\n\n---- broke stdout ----\nhw-skip: not a Tiny\nthread 'broke' panicked at x.rs:1:1:\nboom\n\nfailures:\n    broke\n";
+    let runs = libtest(out);
+    assert_eq!(runs[0].result, TestResult::Failed);
+    assert!(runs[0].detail.contains("boom"), "{}", runs[0].detail);
+}
+
+#[test]
+fn the_load_average_is_the_first_of_sysctls_three() {
+    assert_eq!(load_average("{ 3.32 2.72 2.21 }"), Some(3.32));
+    assert_eq!(load_average("{ 237.08 201.50 180.00 }\n"), Some(237.08));
+    assert_eq!(load_average(""), None);
+    assert_eq!(load_average("{ busy }"), None);
+}
+
 #[test]
 fn globs_match_whole_messages() {
     assert!(glob("first frame", "first frame"));
@@ -211,26 +318,64 @@ const LIST: &str = r#"[
 ]"#;
 
 #[test]
-fn the_default_camera_is_the_first_tiny_2_lite() {
+fn the_default_camera_is_the_first_tiny_2_lite_by_location() {
+    // Two Tiny 2 Lites share 3564:fef9, which camctl refuses as ambiguous,
+    // so the default names the first one's location instead.
     let cams = cameras(LIST).unwrap();
-    assert_eq!(select(&cams, None).unwrap().index, 1);
-    assert!(select(&cams[..1], None).is_none());
+    let (selector, camera) = choose(&cams, None).unwrap();
+    assert_eq!(selector, "0x00122400");
+    assert_eq!(camera.index, 1);
+    assert_eq!(choose(&cams, Some("  ")).unwrap().0, "0x00122400");
+    let err = choose(&cams[..1], None).unwrap_err().to_string();
+    assert!(err.contains("no OBSBOT Tiny 2 Lite (3564:fef9)"), "{err}");
+    assert!(err.contains("FaceTime HD Camera"), "{err}");
+    let err = choose(&[], None).unwrap_err().to_string();
+    assert!(err.contains("no UVC camera"), "{err}");
+}
+
+#[test]
+fn a_chosen_selector_is_kept_as_given() {
+    let cams = cameras(LIST).unwrap();
+    let (selector, camera) = choose(&cams, Some(" facetime ")).unwrap();
+    assert_eq!(selector, "facetime");
+    assert_eq!(camera.index, 0);
+    let err = format!("{:#}", choose(&cams, Some("3564:fef9")).unwrap_err());
+    assert!(err.contains("CAMCTL_HW_CAMERA"), "{err}");
+    assert!(err.contains("matches 2 cameras"), "{err}");
 }
 
 #[test]
 fn a_selector_picks_like_camctl_does() {
     let cams = cameras(LIST).unwrap();
-    let pick = |s: &str| select(&cams, Some(s)).map(|c| c.index);
+    let pick = |s: &str| select(&cams, s).ok().map(|c| c.index);
     assert_eq!(pick("0"), Some(0));
     assert_eq!(pick("2"), Some(2));
     assert_eq!(pick("3"), None);
     assert_eq!(pick("05AC:8514"), Some(0));
     assert_eq!(pick("0x00133400"), Some(2));
+    // camctl reads a location in one to eight hex digits.
+    assert_eq!(pick("0x133400"), Some(2));
+    assert_eq!(pick("0X133400"), Some(2));
     assert_eq!(pick("facetime"), Some(0));
     // A whole name wins over a longer name that contains it.
     assert_eq!(pick("obsbot tiny 2 lite"), Some(2));
-    assert_eq!(pick("tiny"), Some(1));
+    assert_eq!(pick("OBSBOT Tiny 2 Lite StreamCamera"), Some(1));
     assert_eq!(pick("nothing"), None);
+    // Not quite IDs, so part of a name, as camctl reads it.
+    assert_eq!(pick("05a:8514"), None);
+}
+
+#[test]
+fn a_selector_that_matches_several_cameras_is_refused() {
+    let cams = cameras(LIST).unwrap();
+    for ambiguous in ["3564:fef9", "tiny", "obsbot"] {
+        let err = select(&cams, ambiguous).unwrap_err().to_string();
+        assert!(err.contains("matches 2 cameras"), "{ambiguous}: {err}");
+    }
+    let err = select(&cams, "nothing").unwrap_err().to_string();
+    assert!(err.contains("no camera matches nothing"), "{err}");
+    let err = select(&cams, "7").unwrap_err().to_string();
+    assert!(err.contains("no camera 7"), "{err}");
 }
 
 #[test]

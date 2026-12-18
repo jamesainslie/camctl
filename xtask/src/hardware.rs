@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 
 pub use crate::hardware_parse::Pose;
 use crate::hardware_parse::{self as parse, log_line, matches};
-use crate::hardware_report::{self as report, AppTier, CliTier, Environment};
+use crate::hardware_report::{self as report, AppTier, CliTier, Environment, Recovery};
 use crate::hardware_steps;
 use crate::proc::{self, output};
 
@@ -74,7 +74,8 @@ pub enum Probe {
     },
     /// camctl.app is (or is not) running once the step is done.
     App { running: bool },
-    /// camctl.app's idle wakeups over about 10 s, after the step.
+    /// camctl.app's idle wakeups over about 10 s, after the step, with
+    /// the Mac's load: under heavy load top reads them low.
     Wakeups,
 }
 
@@ -212,6 +213,36 @@ pub trait Evidence {
     /// The process's idle wakeup count, sampled every
     /// [`WAKEUP_EVERY_SECS`], [`WAKEUP_SAMPLES`] times.
     fn wakeups(&mut self, pid: u32) -> Result<Vec<u64>>;
+    /// How busy the Mac is.
+    fn load(&mut self) -> Result<Load>;
+}
+
+/// How busy the Mac is: its 1-minute load average and its cores.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Load {
+    pub one_minute: f64,
+    pub cores: usize,
+}
+
+impl Load {
+    /// Whether the load is over a quarter of the cores. top reads idle
+    /// wakeups as 0 on a Mac that busy, whatever the app does (it read 0
+    /// at a load of 237), so a low count proves nothing then.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a core count is far inside f64's exact integer range"
+        )]
+        let cores = self.cores as f64;
+        self.one_minute > cores / 4.0
+    }
+}
+
+impl fmt::Display for Load {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "load {:.1} on {} cores", self.one_minute, self.cores)
+    }
 }
 
 /// How far, in degrees or zoom units, a kept pose may drift: `GET_CUR`
@@ -337,7 +368,9 @@ fn app_finding(running: bool, pid: &Result<Option<u32>>) -> Finding {
     }
 }
 
-fn wakeups_finding(samples: &[u64]) -> Finding {
+/// The wakeups `samples`, judged only when the Mac's `load` is known and
+/// light enough for top to count them.
+fn wakeups_finding(samples: &[u64], load: &Result<Load>) -> Finding {
     if samples.len() < 2 {
         return Finding::shows(format!(
             "top gave {} wakeup sample(s); two or more are needed",
@@ -359,6 +392,20 @@ fn wakeups_finding(samples: &[u64]) -> Finding {
     if deltas.iter().all(|&d| d > 0) {
         // Writing to a String cannot fail.
         let _ = write!(text, "; it woke in every {WAKEUP_EVERY_SECS} s interval");
+    }
+    let load = match load {
+        Ok(load) => *load,
+        Err(e) => {
+            return Finding::shows(format!(
+                "{text}; could not read the load average ({e:#}), and top undercounts under load, so check Activity Monitor's Idle Wake Ups"
+            ));
+        }
+    };
+    let _ = write!(text, " ({load})");
+    if load.busy() {
+        return Finding::shows(format!(
+            "{text}; the Mac is busy (over a quarter of its cores), and top undercounts wakeups under load, so check Activity Monitor's Idle Wake Ups"
+        ));
     }
     if total <= WAKEUPS_ALLOWED {
         Finding::holds(true, text)
@@ -460,7 +507,7 @@ fn gather(
                         WAKEUP_EVERY_SECS * (WAKEUP_SAMPLES as u64 - 1)
                     ));
                     match evidence.wakeups(pid) {
-                        Ok(samples) => wakeups_finding(&samples),
+                        Ok(samples) => wakeups_finding(&samples, &evidence.load()),
                         Err(e) => Finding::shows(format!("could not sample wakeups: {e:#}")),
                     }
                 }
@@ -660,11 +707,9 @@ pub enum Tier {
     App,
 }
 
-/// The variable naming the camera, as a `-c` selector.
-pub const CAMERA_VAR: &str = "CAMCTL_HW_CAMERA";
-
-/// Tier 1's cargo arguments; xtask adds its job limit.
-pub const TIER1_ARGS: [&str; 8] = [
+/// Tier 1's cargo arguments; xtask adds its job limit. `--show-output`
+/// keeps a passing test's `hw-skip:` and `hw-note:` lines for the report.
+pub const TIER1_ARGS: [&str; 9] = [
     "test",
     "-p",
     "camctl-cli",
@@ -673,7 +718,43 @@ pub const TIER1_ARGS: [&str; 8] = [
     "--",
     "--ignored",
     "--test-threads=1",
+    "--show-output",
 ];
+
+/// The cargo arguments that put the camera back from tier 1's snapshot,
+/// after a run that stopped without doing so.
+pub const RESTORE_ARGS: [&str; 11] = [
+    "test",
+    "-p",
+    "camctl-cli",
+    "--test",
+    "hardware",
+    "--",
+    "--ignored",
+    "--exact",
+    "restore_from_snapshot",
+    "--test-threads=1",
+    "--show-output",
+];
+
+/// The variable telling tier 1 where to keep the camera's starting state
+/// while it runs. It deletes the file once it has put the camera back, so
+/// a file left behind means a run stopped with the camera changed.
+pub const SNAPSHOT_VAR: &str = "CAMCTL_HW_SNAPSHOT";
+
+/// Runs cargo with these arguments and these variables added to its
+/// environment.
+pub type RunCargo<'a> = dyn FnMut(&[&str], &[(&str, &str)]) -> Result<CargoRun> + 'a;
+
+/// What one cargo run gave.
+#[derive(Debug)]
+pub struct CargoRun {
+    pub success: bool,
+    /// Its exit status, as shown.
+    pub status: String,
+    /// Its standard output.
+    pub out: String,
+}
 
 /// Which tiers run: `None` to run one, or why it does not.
 #[derive(Debug, PartialEq, Eq)]
@@ -697,31 +778,29 @@ fn plan(only: Option<Tier>, interactive: bool) -> Result<Plan> {
     Ok(Plan { cli, app })
 }
 
-/// The `-c` selector for every camctl call: `CAMCTL_HW_CAMERA`, or the
-/// first Tiny 2 Lite.
-fn selector(var: Option<&str>) -> String {
-    var.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(parse::TINY_2_LITE)
-        .to_owned()
-}
-
 /// Run the hardware checks and write the report.
 pub fn run(only: Option<Tier>, report_path: Option<PathBuf>) -> Result<()> {
     let interactive = std::io::stdin().is_terminal();
     let plan = plan(only, interactive)?;
-    let selector = selector(std::env::var(CAMERA_VAR).ok().as_deref());
     let camctl = proc::cargo_build(&["-p", "camctl-cli", "--bin", "camctl"], "camctl")?;
-    let environment = environment(&camctl, &selector)?;
+    let chosen = std::env::var(parse::CAMERA_VAR).ok();
+    let (environment, selector) = environment(&camctl, chosen.as_deref())?;
     eprintln!("Checking {} with -c {selector}", environment.camera);
+    let target = proc::target_dir()?;
     let mut console = Terminal;
 
-    let cli = match plan.cli {
-        Some(why) => CliTier::NotRun(why.to_owned()),
-        None => cli_tier(&mut console, interactive)?,
+    let mut interrupted = false;
+    let cli = if let Some(why) = plan.cli {
+        CliTier::NotRun(why.to_owned())
+    } else {
+        let (cli, stopped) = cli_tier(&mut console, interactive, &target)?;
+        interrupted = stopped;
+        cli
     };
     let app = if let Some(why) = plan.app {
         AppTier::NotRun(why.to_owned())
+    } else if interrupted {
+        AppTier::NotRun("stopped with Ctrl-C during the CLI checks".to_owned())
     } else {
         let mut evidence = System::new(camctl, selector)?;
         if intro(&mut console, &mut evidence) {
@@ -736,10 +815,7 @@ pub fn run(only: Option<Tier>, report_path: Option<PathBuf>) -> Result<()> {
         }
     };
 
-    let path = match report_path {
-        Some(path) => path,
-        None => proc::target_dir()?.join("hardware-report.md"),
-    };
+    let path = report_path.unwrap_or_else(|| target.join("hardware-report.md"));
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     }
@@ -764,13 +840,20 @@ pub fn run(only: Option<Tier>, report_path: Option<PathBuf>) -> Result<()> {
 }
 
 /// Run tier 1, showing its output as it comes, and read each test's
-/// result from libtest's output.
-fn cli_tier(console: &mut dyn Console, interactive: bool) -> Result<CliTier> {
+/// result from libtest's output. Ctrl-C stops the tests but not xtask,
+/// which puts the camera back if they left it changed and writes the
+/// report; the second value says whether that happened.
+fn cli_tier(
+    console: &mut dyn Console,
+    interactive: bool,
+    target: &Path,
+) -> Result<(CliTier, bool)> {
     console.say(&format!(
         "\nCLI checks (tier 1): {}\n\
          They move the camera, and a sleeping Tiny 2 Lite ignores pan and tilt until\n\
          an app opens its video, so show camctl.app's preview first. The app only\n\
-         reads the camera while idle, so it does not fight the CLI.",
+         reads the camera while idle, so it does not fight the CLI. Ctrl-C stops\n\
+         them, and the camera is put back as it was.",
         report::TIER1
     ));
     if interactive {
@@ -779,16 +862,84 @@ fn cli_tier(console: &mut dyn Console, interactive: bool) -> Result<CliTier> {
             "Press Enter to run them, s to skip them, q to quit: ",
         ) {
             Go::Ready => {}
-            Go::Skip => return Ok(CliTier::NotRun("skipped by the tester".to_owned())),
+            Go::Skip => return Ok((CliTier::NotRun("skipped by the tester".to_owned()), false)),
             Go::Quit => bail!("stopped by the tester"),
         }
     }
-    let (status, out) = proc::cargo_tee(&TIER1_ARGS)?;
+    let snapshot = target.join("hardware-snapshot.json");
+    let interrupts = proc::Interrupts::catch()?;
+    let cli = run_cli(
+        &mut |args: &[&str], envs: &[(&str, &str)]| {
+            let (status, out) = proc::cargo_tee(args, envs)?;
+            Ok(CargoRun {
+                success: status.success(),
+                status: status.to_string(),
+                out,
+            })
+        },
+        &snapshot,
+    )?;
+    Ok((cli, interrupts.seen()))
+}
+
+/// Run tier 1 with `cargo`, telling it to keep its snapshot at
+/// `snapshot`. When the run fails (a test failed, the binary died, or
+/// Ctrl-C stopped it) and the snapshot is still there, the camera was
+/// left changed, so run the test that puts it back from the snapshot,
+/// and record how that went.
+fn run_cli(cargo: &mut RunCargo<'_>, snapshot: &Path) -> Result<CliTier> {
+    let path = snapshot.display().to_string();
+    let envs = [(SNAPSHOT_VAR, path.as_str())];
+    let run = cargo(&TIER1_ARGS, &envs)?;
+    let recovery = if !run.success && snapshot.exists() {
+        eprintln!("\nTier 1 stopped with the camera changed; putting it back from {path}.");
+        // A restore that cannot run is recorded, so the report still
+        // shows tier 1's results and how to put the camera back.
+        let restore = cargo(&RESTORE_ARGS, &envs).unwrap_or_else(|e| CargoRun {
+            success: false,
+            status: format!("could not run it: {e:#}"),
+            out: String::new(),
+        });
+        Some(recovery(&run.status, &restore, snapshot.exists(), &path))
+    } else {
+        None
+    };
     Ok(CliTier::Ran {
-        success: status.success(),
-        status: status.to_string(),
-        tests: parse::libtest(&out),
+        success: run.success,
+        status: run.status,
+        tests: parse::libtest(&run.out),
+        recovery,
     })
+}
+
+/// How putting the camera back went, from the `restore` run and whether
+/// the snapshot at `path` is still there (tier 1 deletes it once the
+/// camera is back). `stopped` is how tier 1 ended.
+fn recovery(stopped: &str, restore: &CargoRun, kept: bool, path: &str) -> Recovery {
+    let test = parse::libtest(&restore.out)
+        .into_iter()
+        .find(|t| t.name == "restore_from_snapshot");
+    let said = test.as_ref().map(|t| t.detail.as_str()).unwrap_or_default();
+    let restored = restore.success && !kept;
+    let mut detail = if restored {
+        format!("tier 1 stopped ({stopped}) with the camera changed; put it back from {path}")
+    } else {
+        format!(
+            "tier 1 stopped ({stopped}) with the camera changed, and putting it back failed ({})",
+            restore.status
+        )
+    };
+    if !said.is_empty() {
+        let _ = write!(detail, ": {said}");
+    }
+    if !restored && kept {
+        let _ = write!(
+            detail,
+            "\nIts starting state is still in {path}; put it back with `{SNAPSHOT_VAR}={path} cargo {}`",
+            RESTORE_ARGS.join(" ")
+        );
+    }
+    Recovery { restored, detail }
 }
 
 /// The tester's terminal: standard output and input.
@@ -828,15 +979,13 @@ fn capture(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Where and on what the checks run. Fails when no camera matches.
-fn environment(camctl: &Path, selector: &str) -> Result<Environment> {
+/// Where and on what the checks run, and the `-c` selector that picks
+/// the camera: `chosen` (from `CAMCTL_HW_CAMERA`), or else the first Tiny
+/// 2 Lite's location. Fails when no camera, or more than one, matches.
+fn environment(camctl: &Path, chosen: Option<&str>) -> Result<(Environment, String)> {
     let list = capture(Command::new(camctl).args(["--json", "list"]))?;
     let cameras = parse::cameras(&list)?;
-    let camera = parse::select(&cameras, Some(selector)).with_context(|| {
-        format!(
-            "no camera matches `-c {selector}`; plug in the Tiny 2 Lite, or set {CAMERA_VAR} to pick another"
-        )
-    })?;
+    let (selector, camera) = parse::choose(&cameras, chosen)?;
     let macos = format!(
         "{} ({})",
         output("sw_vers", &["-productVersion"])?,
@@ -858,14 +1007,15 @@ fn environment(camctl: &Path, selector: &str) -> Result<Environment> {
             .env("TZ", "America/New_York")
             .args(["-r", &secs, format]),
     )?;
-    Ok(Environment {
+    let environment = Environment {
         date: parse::when(&utc, &et),
         macos,
         camctl: capture(Command::new(camctl).arg("--version"))?,
         commit,
         camera: camera.to_string(),
-        selector: selector.to_owned(),
-    })
+        selector: selector.clone(),
+    };
+    Ok((environment, selector))
 }
 
 /// Evidence from this Mac: the app's log, camctl, pgrep and top.
@@ -963,6 +1113,16 @@ impl Evidence for System {
             "pid,idlew",
         ]))?;
         Ok(parse::top_samples(&out))
+    }
+
+    fn load(&mut self) -> Result<Load> {
+        let out = capture(Command::new("sysctl").args(["-n", "vm.loadavg"]))?;
+        let one_minute = parse::load_average(&out)
+            .with_context(|| format!("sysctl vm.loadavg printed {out:?}"))?;
+        let cores = std::thread::available_parallelism()
+            .context("could not count the cores")?
+            .get();
+        Ok(Load { one_minute, cores })
     }
 }
 
