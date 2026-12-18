@@ -34,9 +34,14 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   descriptor, for test fixtures.
 - Press `?` in the preview, or choose **Keyboard Shortcuts** in the menu
   bar menu, to see every key and gesture over the video. `?` or `Esc`
-  hides them again, and the bar under the video mentions `?`.
+  hides them again, and the bar under the video mentions `?`. While they
+  are shown, the other keys leave the camera alone, as clicks and
+  scrolls do, and a key held when they open stops moving it. VoiceOver
+  reads each row in words, such as "Left arrow: Pan left".
 - The pad's buttons have tooltips naming what they do and their key,
   such as "Pan left (Left arrow)", and are labelled for VoiceOver.
+  Pressing an arrow or zoom button with VoiceOver moves the camera one
+  step that way.
 - When camera access is off, the preview has an **Open Privacy
   Settings** button that opens the Camera pane of System Settings.
 - On a trackpad, scrolling sideways pans and pinching zooms. Sideways
@@ -126,6 +131,12 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   just sent, such as Home's pan and zoom.
 - Choosing Keyboard Shortcuts in the menu bar menu focuses the preview,
   so `Esc` closes the overlay.
+- Choosing one camera and then another in quick succession always
+  shows the one chosen last, even when listing the cameras for the
+  first choice takes longer.
+- A camera plugged in while the preview is still picking which camera
+  to show is looked at again once it has picked, so the preview no
+  longer stays on the built-in camera when the camera you chose arrives.
 
 ## [0.1.3] - 2026-10-29
 

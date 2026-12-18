@@ -116,6 +116,40 @@ impl KeyAction {
             _ => KeyAction::Move(MoveKey::from_key(key)?),
         })
     }
+
+    /// What this key does now: with the shortcuts shown (`shortcuts`) or
+    /// not, and the camera `asleep` or not. The shortcuts can be read
+    /// while asleep, and nothing else works then. While they are shown,
+    /// only `?` and `Esc` act, as pointer input reaches nothing under the
+    /// overlay either.
+    pub(super) fn effect(self, shortcuts: bool, asleep: bool) -> KeyEffect {
+        match self {
+            KeyAction::Shortcuts => KeyEffect::ToggleShortcuts,
+            KeyAction::Close if shortcuts => KeyEffect::HideShortcuts,
+            KeyAction::Close => KeyEffect::Pass,
+            _ if shortcuts => KeyEffect::Swallow,
+            _ if asleep => KeyEffect::Pass,
+            KeyAction::Home => KeyEffect::Home,
+            KeyAction::Move(key) => KeyEffect::Move(key),
+        }
+    }
+}
+
+/// What a key press does now (see [`KeyAction::effect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyEffect {
+    /// Show or hide the shortcuts.
+    ToggleShortcuts,
+    /// Hide the shortcuts.
+    HideShortcuts,
+    /// Aim straight ahead, zoomed out.
+    Home,
+    /// Move while held.
+    Move(MoveKey),
+    /// The preview's key, but it does nothing now; nothing else gets it.
+    Swallow,
+    /// Not for the preview now; let it through.
+    Pass,
 }
 
 /// What a row of the shortcuts is about.
@@ -137,6 +171,20 @@ pub(super) struct Shortcut {
     /// What they do.
     pub(super) does: &'static str,
     pub(super) binds: Binds,
+}
+
+impl Shortcut {
+    /// The row in words, for assistive technology: the keys as spoken and
+    /// what they do, such as "Left arrow: Pan left".
+    pub(super) fn label(&self) -> String {
+        format!("{}: {}", self.spoken, self.does)
+    }
+}
+
+/// A row of [`GESTURES`] in words, for assistive technology, such as
+/// "Click: Aim at that point".
+pub(super) fn gesture_label(what: &str, does: &str) -> String {
+    format!("{what}: {does}")
 }
 
 /// Every key the preview handles, in the order the overlay lists them.
@@ -267,6 +315,31 @@ pub(super) fn scroll_move(
     }
 }
 
+/// One fixed move: degrees to turn towards the camera's right and up (the
+/// camera's pan sign is applied later), and zoom units.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(super) struct Step {
+    pub(super) right: f64,
+    pub(super) up: f64,
+    pub(super) zoom_in: f64,
+}
+
+/// The move a pad button makes when assistive technology presses it,
+/// rather than holding it with the mouse: one line of scroll the way its
+/// key moves. Input is given on the picture, so on a `mirrored` one
+/// sideways is flipped, and turning is finer the more the picture is
+/// magnified (`zoom_factor`), as for scrolling.
+pub(super) fn nudge_step(key: MoveKey, mirrored: bool, zoom_factor: f64) -> Step {
+    let stick = key.stick();
+    let stick = if mirrored { stick.mirrored() } else { stick };
+    let turn = PAN_PER_LINE / zoom_factor.max(1.0);
+    Step {
+        right: stick.right * turn,
+        up: stick.up * turn,
+        zoom_in: stick.zoom_in * ZOOM_PER_LINE,
+    }
+}
+
 /// Zoom units for a pinch that magnifies by `delta` (0.1 is 10 percent
 /// larger). Spreading the fingers zooms in.
 pub(super) fn pinch_zoom(delta: f32) -> f64 {
@@ -377,6 +450,14 @@ impl Input {
             video_bounds: Rc::new(Cell::new(Bounds::default())),
             shortcuts: false,
         }
+    }
+
+    /// Show the shortcuts over the video, and let go of everything held:
+    /// a key held while pressing `?` must not go on moving the camera
+    /// behind the overlay, whose keys and pointer input reach nothing.
+    pub(super) fn open_shortcuts(&mut self) {
+        self.shortcuts = true;
+        self.held.release_all();
     }
 }
 
@@ -586,30 +667,34 @@ impl Preview {
         let Some(action) = KeyAction::from_key(event.keystroke.key.as_str()) else {
             return;
         };
-        // The shortcuts can be read while asleep; nothing else works then.
-        let key = match action {
-            KeyAction::Shortcuts => {
+        let key = match action.effect(self.input.shortcuts, self.keeper.is_asleep()) {
+            KeyEffect::Pass => return,
+            KeyEffect::ToggleShortcuts => {
                 if !event.is_held {
-                    self.input.shortcuts = !self.input.shortcuts;
-                    cx.notify();
+                    if self.input.shortcuts {
+                        self.hide_shortcuts(cx);
+                    } else {
+                        self.open_shortcuts(window, cx);
+                    }
                 }
                 cx.stop_propagation();
                 return;
             }
-            KeyAction::Close => {
-                if self.input.shortcuts {
-                    self.hide_shortcuts(cx);
-                    cx.stop_propagation();
-                }
+            KeyEffect::HideShortcuts => {
+                self.hide_shortcuts(cx);
+                cx.stop_propagation();
                 return;
             }
-            _ if self.keeper.is_asleep() => return,
-            KeyAction::Home => {
+            KeyEffect::Swallow => {
+                cx.stop_propagation();
+                return;
+            }
+            KeyEffect::Home => {
                 self.home(window, cx);
                 cx.stop_propagation();
                 return;
             }
-            KeyAction::Move(key) => key,
+            KeyEffect::Move(key) => key,
         };
         cx.stop_propagation();
         if event.is_held {
@@ -622,8 +707,15 @@ impl Preview {
     /// Show the keyboard shortcuts over the video, and focus the preview
     /// so its keys, Esc among them, reach it.
     pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.shortcuts = true;
+        self.open_shortcuts(window, cx);
         window.focus(&self.focus, cx);
+    }
+
+    /// Show the keyboard shortcuts, letting go of anything held so the
+    /// camera stops (see [`Input::open_shortcuts`]).
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.open_shortcuts();
+        self.update_stick(window, cx);
         cx.notify();
     }
 
@@ -756,7 +848,7 @@ impl Preview {
             cx.stop_propagation();
         }
         if step.right != 0.0 && self.keeper.can_aim() {
-            self.pan_by(step.right, cx);
+            self.turn_by(step.right, 0.0, cx);
             cx.stop_propagation();
         }
     }
@@ -776,14 +868,14 @@ impl Preview {
     }
 
     /// Turn `right` degrees towards the camera's right (negative for its
-    /// left), tilt unchanged.
-    fn pan_by(&mut self, right: f64, cx: &mut Context<Self>) {
+    /// left) and `up` degrees up (negative for down).
+    fn turn_by(&mut self, right: f64, up: f64, cx: &mut Context<Self>) {
         let Some(motion) = self.keeper.motion_mut() else {
             return;
         };
         let rig = *motion.rig();
         let pan = rig.pan + rig.pan_direction.sign() * right;
-        if let Some(aim) = motion.aim(pan, rig.tilt) {
+        if let Some(aim) = motion.aim(pan, rig.tilt + up) {
             self.send(
                 Targets {
                     pan_tilt: Some(aim),
@@ -805,6 +897,24 @@ impl Preview {
         self.input.held.button = Some(stick);
         self.update_stick(window, cx);
     }
+
+    /// Assistive technology pressed the pad button for `key`, which it
+    /// cannot hold: move one fixed step that way (see [`nudge_step`]).
+    pub(super) fn nudge(&mut self, key: MoveKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keeper.is_asleep() || self.input.shortcuts {
+            return;
+        }
+        let Some(factor) = self.keeper.motion().map(Motion::zoom_factor) else {
+            return;
+        };
+        let step = nudge_step(key, self.stream.mirrored, factor);
+        if step.zoom_in != 0.0 && self.keeper.can_zoom() {
+            self.zoom_by(step.zoom_in, window, cx);
+        }
+        if (step.right != 0.0 || step.up != 0.0) && self.keeper.can_aim() {
+            self.turn_by(step.right, step.up, cx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -813,9 +923,153 @@ mod tests {
     use gpui_kit::{ScrollDelta, point, px};
 
     use super::{
-        Binds, Held, KeyAction, MoveKey, PAN_PER_LINE, PAN_PER_PIXEL, Press, SHORTCUTS, SLOW,
-        ScrollMove, ZOOM_PER_LINE, ZOOM_PER_PINCH, ZOOM_PER_PIXEL, pinch_zoom, scroll_move, tip,
+        Binds, GESTURES, Held, Input, KeyAction, KeyEffect, MoveKey, PAN_PER_LINE, PAN_PER_PIXEL,
+        Press, SHORTCUTS, SLOW, ScrollMove, Shortcut, Step, ZOOM_PER_LINE, ZOOM_PER_PINCH,
+        ZOOM_PER_PIXEL, gesture_label, nudge_step, pinch_zoom, scroll_move, tip,
     };
+
+    #[test]
+    fn keys_do_what_they_say_with_the_shortcuts_hidden() {
+        let cases = [
+            (KeyAction::Shortcuts, KeyEffect::ToggleShortcuts),
+            (KeyAction::Close, KeyEffect::Pass),
+            (KeyAction::Home, KeyEffect::Home),
+            (
+                KeyAction::Move(MoveKey::Left),
+                KeyEffect::Move(MoveKey::Left),
+            ),
+            (
+                KeyAction::Move(MoveKey::ZoomIn),
+                KeyEffect::Move(MoveKey::ZoomIn),
+            ),
+        ];
+        for (action, want) in cases {
+            assert_eq!(action.effect(false, false), want, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn with_the_shortcuts_shown_only_question_mark_and_escape_act() {
+        // Like a click or scroll on the overlay, a movement key must not
+        // aim or zoom the camera behind it; it is kept from anything else.
+        let cases = [
+            (KeyAction::Shortcuts, KeyEffect::ToggleShortcuts),
+            (KeyAction::Close, KeyEffect::HideShortcuts),
+            (KeyAction::Home, KeyEffect::Swallow),
+            (KeyAction::Move(MoveKey::Left), KeyEffect::Swallow),
+            (KeyAction::Move(MoveKey::Up), KeyEffect::Swallow),
+            (KeyAction::Move(MoveKey::ZoomOut), KeyEffect::Swallow),
+        ];
+        for asleep in [false, true] {
+            for (action, want) in cases {
+                assert_eq!(action.effect(true, asleep), want, "{action:?} {asleep}");
+            }
+        }
+    }
+
+    #[test]
+    fn asleep_only_the_shortcuts_keys_act() {
+        assert_eq!(
+            KeyAction::Shortcuts.effect(false, true),
+            KeyEffect::ToggleShortcuts
+        );
+        assert_eq!(KeyAction::Home.effect(false, true), KeyEffect::Pass);
+        assert_eq!(
+            KeyAction::Move(MoveKey::Down).effect(false, true),
+            KeyEffect::Pass
+        );
+    }
+
+    #[test]
+    fn opening_the_shortcuts_lets_go_of_everything_held() {
+        // A key held while pressing ? would otherwise keep moving the
+        // camera behind the overlay, its key-up swallowed or never sent.
+        let mut input = Input::new();
+        input.held.press_key(MoveKey::Right, false);
+        input.held.button = Some(stick(0.0, 0.0, 1.0));
+        input.open_shortcuts();
+        assert!(input.shortcuts);
+        assert_eq!(input.held.screen_stick(), Stick::default());
+        assert!(input.held.button.is_none());
+    }
+
+    #[test]
+    fn a_nudge_moves_one_line_the_way_its_key_does() {
+        let cases = [
+            (MoveKey::Left, step(-PAN_PER_LINE, 0.0, 0.0)),
+            (MoveKey::Right, step(PAN_PER_LINE, 0.0, 0.0)),
+            (MoveKey::Up, step(0.0, PAN_PER_LINE, 0.0)),
+            (MoveKey::Down, step(0.0, -PAN_PER_LINE, 0.0)),
+            (MoveKey::ZoomIn, step(0.0, 0.0, ZOOM_PER_LINE)),
+            (MoveKey::ZoomOut, step(0.0, 0.0, -ZOOM_PER_LINE)),
+        ];
+        for (key, want) in cases {
+            assert_eq!(nudge_step(key, false, 1.0), want, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_nudge_follows_the_mirrored_picture_sideways_only() {
+        assert_eq!(
+            nudge_step(MoveKey::Left, true, 1.0),
+            step(PAN_PER_LINE, 0.0, 0.0)
+        );
+        assert_eq!(
+            nudge_step(MoveKey::Up, true, 1.0),
+            step(0.0, PAN_PER_LINE, 0.0)
+        );
+        assert_eq!(
+            nudge_step(MoveKey::ZoomIn, true, 1.0),
+            step(0.0, 0.0, ZOOM_PER_LINE)
+        );
+    }
+
+    #[test]
+    fn a_nudge_turns_less_when_zoomed_in_but_zooms_the_same() {
+        assert_eq!(
+            nudge_step(MoveKey::Right, false, 2.0),
+            step(PAN_PER_LINE / 2.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            nudge_step(MoveKey::Down, false, 4.0),
+            step(0.0, -PAN_PER_LINE / 4.0, 0.0)
+        );
+        assert_eq!(
+            nudge_step(MoveKey::ZoomOut, false, 4.0),
+            step(0.0, 0.0, -ZOOM_PER_LINE)
+        );
+        assert_eq!(
+            nudge_step(MoveKey::Left, false, 0.0),
+            step(-PAN_PER_LINE, 0.0, 0.0),
+            "a zoom factor below 1 counts as 1"
+        );
+    }
+
+    fn step(right: f64, up: f64, zoom_in: f64) -> Step {
+        Step { right, up, zoom_in }
+    }
+
+    #[test]
+    fn shortcut_rows_are_named_in_words_for_assistive_technology() {
+        let labels: Vec<String> = SHORTCUTS.iter().map(Shortcut::label).collect();
+        assert_eq!(labels[0], "Left arrow: Pan left");
+        assert!(labels.contains(&"Escape: Hide these shortcuts".to_owned()));
+        assert!(labels.contains(&"H or 0: Home: straight ahead, zoomed out".to_owned()));
+        for label in &labels {
+            for glyph in ["←", "→", "↑", "↓", "Esc:"] {
+                assert!(!label.contains(glyph), "{label:?} has {glyph:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gesture_rows_are_named_by_what_and_what_it_does() {
+        let (what, does) = GESTURES[0];
+        assert_eq!(
+            gesture_label(what, does),
+            "Drag: Look around, faster the further you drag"
+        );
+    }
 
     fn stick(right: f64, up: f64, zoom_in: f64) -> Stick {
         Stick { right, up, zoom_in }

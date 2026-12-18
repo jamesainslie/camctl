@@ -10,13 +10,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Div, Entity, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, Window, canvas, div, hsla, px, surface,
+    AccessibleAction, AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Div,
+    Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, hsla, px, surface,
 };
 
-use super::input::{GESTURES, KeyAction, MoveKey, SHORTCUTS, tip};
+use super::input::{GESTURES, KeyAction, MoveKey, SHORTCUTS, gesture_label, tip};
 use super::link::{LinkStatus, hint};
 use super::{Preview, Status};
 
@@ -147,7 +147,9 @@ impl Preview {
     }
 
     /// A round pad button that moves as `key` does while held. The release
-    /// is caught at window level by `on_release`.
+    /// is caught at window level by `on_release`. Assistive technology,
+    /// which presses rather than holds, moves it one step instead; that is
+    /// not a click handler, which would also fire after a mouse hold.
     fn hold_button(
         id: &'static str,
         icon: IconName,
@@ -155,13 +157,18 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let stick = key.stick();
-        pad_button(id, icon, tip(KeyAction::Move(key))).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.press_button(stick, window, cx);
-                cx.stop_propagation();
-            }),
-        )
+        let preview = cx.weak_entity();
+        pad_button(id, icon, tip(KeyAction::Move(key)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.press_button(stick, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let _ = preview.update(cx, |this, cx| this.nudge(key, window, cx));
+            })
     }
 
     /// Sleep while awake, Wake while asleep.
@@ -271,39 +278,24 @@ impl Preview {
     /// The keyboard shortcuts, over the video. A click outside the panel
     /// hides them, and nothing under them is aimed or zoomed.
     fn shortcuts(colors: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
-        let cap = |text: &'static str| {
-            div()
-                .min_w(px(22.))
-                .h(px(20.))
-                .px_1p5()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.secondary)
-                .text_xs()
-                .child(text)
-        };
-        let row = |keys: Div, does: &'static str| {
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(keys.w(px(120.)).flex_shrink_0())
-                .child(does)
-        };
-        let keys = SHORTCUTS.iter().map(|shortcut| {
-            row(
+        let keys = SHORTCUTS.iter().enumerate().map(|(i, shortcut)| {
+            overlay_row(
+                format!("shortcut-{i}"),
+                shortcut.label(),
                 h_flex()
                     .gap_1()
-                    .children(shortcut.caps.iter().map(|c| cap(c))),
+                    .children(shortcut.caps.iter().map(|c| keycap(colors, c))),
                 shortcut.does,
             )
         });
-        let gestures = GESTURES
-            .iter()
-            .map(|&(what, does)| row(div().text_color(colors.muted).child(what), does));
+        let gestures = GESTURES.iter().enumerate().map(|(i, &(what, does))| {
+            overlay_row(
+                format!("gesture-{i}"),
+                gesture_label(what, does),
+                div().text_color(colors.muted).child(what),
+                does,
+            )
+        });
         div()
             .id("shortcuts")
             .absolute()
@@ -349,19 +341,17 @@ impl Preview {
                     )
                     .children(keys)
                     .child(
-                        div()
+                        overlay_text("gestures-heading", "Mouse and Trackpad")
                             .pt_2()
                             .pb_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Mouse and Trackpad"),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .children(gestures)
                     .child(
-                        div()
+                        overlay_text("shortcuts-footer", "Press ? or Esc to close")
                             .pt_2()
                             .text_xs()
-                            .text_color(colors.muted)
-                            .child("Press ? or Esc to close"),
+                            .text_color(colors.muted),
                     ),
             )
     }
@@ -447,6 +437,44 @@ impl Preview {
                 .child(self.sleep_button(cx)),
         )
     }
+}
+
+/// A key as drawn in the shortcuts overlay.
+fn keycap(colors: Colors, text: &'static str) -> Div {
+    div()
+        .min_w(px(22.))
+        .h(px(20.))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.secondary)
+        .text_xs()
+        .child(text)
+}
+
+/// A row of the shortcuts overlay: `keys` and what they do (`does`).
+/// Plain text is not in the accessibility tree, so the row is one node
+/// that says it all in words (`spoken`), the keys by name and not by
+/// glyph. GPUI names a label node by its value, as it does its own text.
+fn overlay_row(id: String, spoken: String, keys: Div, does: &'static str) -> Stateful<Div> {
+    h_flex()
+        .id(SharedString::from(id))
+        .role(Role::Label)
+        .aria_value(spoken)
+        .gap_3()
+        .items_center()
+        .child(keys.w(px(120.)).flex_shrink_0())
+        .child(does)
+}
+
+/// A line of text in the shortcuts overlay, given to assistive technology
+/// as it reads.
+fn overlay_text(id: &'static str, text: &'static str) -> Stateful<Div> {
+    div().id(id).role(Role::Label).aria_value(text).child(text)
 }
 
 /// A round pad button, named `label` in its tooltip and to assistive

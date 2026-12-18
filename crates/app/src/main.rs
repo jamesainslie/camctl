@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 use objc2::MainThreadMarker;
 
-use crate::cameras::{Camera, Listings};
+use crate::cameras::{Camera, Choices, Listings};
 use crate::devices::{DeviceFollower, Tick};
 use crate::lifecycle::Phase;
 use crate::preview::{Preview, PreviewEvent, Sleep};
@@ -72,6 +72,8 @@ struct Shell {
     sleeps: HashMap<String, Sleep>,
     /// Orders camera listings, so the menu never goes back to an older one.
     listings: Listings,
+    /// Orders camera choices, so only the last one made is applied.
+    choices: Choices,
     _away: away::AwayWatch,
     _system: system::SystemWatch,
 }
@@ -207,12 +209,22 @@ fn list_cameras(cx: &mut App) -> Task<Vec<Camera>> {
 }
 
 /// Preview and control another camera, and remember the choice, once
-/// the cameras connected now are known.
+/// the cameras connected now are known. A choice made after this one
+/// wins, whichever listing finishes first.
 fn choose_camera(unique_id: String, cx: &mut App) {
+    let mine = cx.global_mut::<Shell>().choices.start();
     let cameras = list_cameras(cx);
     cx.spawn(async move |cx| {
         let cameras = cameras.await;
-        cx.update(|cx| switch_to_camera(&unique_id, &cameras, cx));
+        cx.update(|cx| {
+            if !cx.global::<Shell>().choices.is_latest(mine) {
+                events::record(&format!(
+                    "a later choice replaced camera [{unique_id}]; not switching to it"
+                ));
+                return;
+            }
+            switch_to_camera(&unique_id, &cameras, cx);
+        });
     })
     .detach();
 }
@@ -227,8 +239,9 @@ fn switch_to_camera(unique_id: &str, cameras: &[Camera], cx: &mut App) {
     }
     prefs::set_camera(unique_id);
     let shell = cx.global::<Shell>();
-    // The switch under way opens whichever camera was chosen last, and
-    // quitting opens none.
+    // The switch under way opens whichever camera was chosen last (only
+    // the last choice gets this far; see `choose_camera`), and quitting
+    // opens none.
     if shell.phase.is_busy() {
         return;
     }
@@ -373,6 +386,31 @@ fn follow_devices(cx: &mut App) {
     .detach();
 }
 
+/// When a follow of the cameras may look at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowGate {
+    /// Now.
+    Now,
+    /// Once the cameras have settled again: a switch is under way, or the
+    /// preview is still picking its camera from a list that began before
+    /// the change this follow is for, so it may miss a camera that has
+    /// just arrived.
+    Later,
+    /// Not at all: camctl is quitting.
+    Never,
+}
+
+/// When to follow the cameras in `phase`. `picking` is whether the
+/// preview is still picking its camera, or `None` with no preview window.
+fn follow_gate(phase: Phase, picking: Option<bool>) -> FollowGate {
+    match phase {
+        Phase::Quitting => FollowGate::Never,
+        Phase::Switching => FollowGate::Later,
+        Phase::Running if picking == Some(true) => FollowGate::Later,
+        Phase::Running => FollowGate::Now,
+    }
+}
+
 /// Reopen the preview if `cameras`, the ones connected now, call for it:
 /// the one it shows went away or came back, or the camera it should show
 /// (the chosen one, or a USB camera over the built-in) arrived.
@@ -382,14 +420,21 @@ fn follow_cameras(cameras: &[Camera], cx: &mut App) {
     if cx.global::<Shell>().devices.is_waiting() {
         return;
     }
-    match cx.global::<Shell>().phase {
-        Phase::Quitting => return,
-        Phase::Switching => {
-            // Look again once the switch is done.
+    let shell = cx.global::<Shell>();
+    let picking = shell
+        .preview
+        .as_ref()
+        .map(|(_, preview)| preview.read(cx).is_picking());
+    match follow_gate(shell.phase, picking) {
+        FollowGate::Never => return,
+        // Look again once the switch is done, or once the preview has
+        // picked its camera, keeping the cameras that reconnected for
+        // that look.
+        FollowGate::Later => {
             devices_changed(DEVICES_SETTLE, cx);
             return;
         }
-        Phase::Running => {}
+        FollowGate::Now => {}
     }
     let connected = cx.global_mut::<Shell>().devices.take_connected();
     // No window yet: the preview picks a camera when it opens.
@@ -398,10 +443,6 @@ fn follow_cameras(cameras: &[Camera], cx: &mut App) {
     };
     let ids: Vec<&str> = cameras.iter().map(|c| c.unique_id.as_str()).collect();
     let shown = preview.read(cx);
-    // Still picking its camera, from a list as fresh as this one.
-    if shown.is_picking() {
-        return;
-    }
     let target = shown.target_id().map(str::to_owned);
     let showing = Showing {
         target: target.as_deref(),
@@ -638,6 +679,7 @@ fn main() {
                 devices: DeviceFollower::default(),
                 sleeps: HashMap::new(),
                 listings: Listings::default(),
+                choices: Choices::default(),
                 _away: away,
                 _system: system,
             });
@@ -664,4 +706,38 @@ fn main() {
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FollowGate, follow_gate};
+    use crate::lifecycle::Phase;
+
+    #[test]
+    fn a_running_app_follows_the_cameras_now() {
+        assert_eq!(follow_gate(Phase::Running, Some(false)), FollowGate::Now);
+        assert_eq!(
+            follow_gate(Phase::Running, None),
+            FollowGate::Now,
+            "no window: the follow only clears what it was told"
+        );
+    }
+
+    #[test]
+    fn a_preview_still_picking_puts_the_follow_off_until_it_has_picked() {
+        // Its list began before the change this follow is for, so it may
+        // miss a camera that has just arrived.
+        assert_eq!(follow_gate(Phase::Running, Some(true)), FollowGate::Later);
+    }
+
+    #[test]
+    fn a_switch_puts_the_follow_off_and_quitting_drops_it() {
+        assert_eq!(
+            follow_gate(Phase::Switching, Some(false)),
+            FollowGate::Later
+        );
+        assert_eq!(follow_gate(Phase::Switching, None), FollowGate::Later);
+        assert_eq!(follow_gate(Phase::Quitting, Some(true)), FollowGate::Never);
+        assert_eq!(follow_gate(Phase::Quitting, None), FollowGate::Never);
+    }
 }
