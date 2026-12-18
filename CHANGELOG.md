@@ -59,6 +59,11 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 - When camctl gives up reaching the camera's controls, the bar under
   the video says why and suggests Reconnect Camera, even if the
   controls never opened.
+- Listing the connected cameras no longer holds up the menu bar or the
+  preview: camctl lists them on a background thread when the preview
+  opens, when you pick a camera, and when cameras connect or
+  disconnect. The Camera menu shows the list from the last change, so
+  opening it never waits.
 
 ### Fixed
 
@@ -67,6 +72,10 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   seconds later.
 - The menu bar icon no longer shows the camera as live after camctl
   gives up on a stream that sends no video.
+- Reconnect Camera, Sleep Camera and the Mac waking no longer act on
+  the closing preview when you quit during a camera switch, and
+  Reconnect Camera or choosing a camera while quitting no longer opens
+  a new preview.
 
 ## [0.1.3] - 2026-10-29
 
