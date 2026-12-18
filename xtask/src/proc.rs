@@ -3,8 +3,9 @@
 //! long they took.
 
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -127,6 +128,43 @@ pub fn cargo_build(args: &[&str], bin: &str) -> Result<PathBuf> {
         .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
         .with_context(|| format!("cargo built no executable named {bin}"))
+}
+
+/// Run cargo with `args` and the job limit, echoing its standard output
+/// as it arrives (libtest prints a test's name before it runs) and
+/// returning it with the exit status, success or not. Standard error
+/// goes straight to the terminal.
+pub fn cargo_tee(args: &[&str]) -> Result<(ExitStatus, String)> {
+    let all = with_jobs(args);
+    eprintln!("$ cargo {}", all.join(" "));
+    let mut child = Command::new("cargo")
+        .args(&all)
+        .current_dir(root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("could not run cargo")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("cargo's output was not piped")?;
+    let mut captured = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut terminal = std::io::stdout();
+    loop {
+        let n = stdout
+            .read(&mut chunk)
+            .context("could not read cargo's output")?;
+        if n == 0 {
+            break;
+        }
+        captured.extend_from_slice(&chunk[..n]);
+        // Echoing is for the tester's benefit; the capture is what counts.
+        let _ = terminal.write_all(&chunk[..n]);
+        let _ = terminal.flush();
+    }
+    let status = child.wait().context("could not wait for cargo")?;
+    Ok((status, String::from_utf8_lossy(&captured).into_owned()))
 }
 
 /// Cargo's target directory, as cargo itself resolves it.

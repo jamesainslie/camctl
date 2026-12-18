@@ -7,6 +7,10 @@ mod changelog;
 mod checks;
 mod commit_msg;
 mod dist;
+mod hardware;
+mod hardware_parse;
+mod hardware_report;
+mod hardware_steps;
 mod homebrew;
 mod manifest;
 mod pre_push;
@@ -112,6 +116,19 @@ enum Task {
         #[arg(long)]
         sums: Option<PathBuf>,
     },
+    /// Check camctl on a real OBSBOT Tiny 2 Lite: the automated CLI
+    /// suite (crates/cli/tests/hardware.rs), then the guided app checks,
+    /// and write a Markdown report. Set `CAMCTL_HW_CAMERA` to a `-c`
+    /// selector to check another camera.
+    Hardware {
+        /// Run one tier only.
+        #[arg(long, value_enum)]
+        only: Option<hardware::Tier>,
+        /// Where to write the report (default: hardware-report.md in
+        /// cargo's target directory).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     /// Print the workspace version.
     Version,
 }
@@ -188,6 +205,7 @@ fn main() -> Result<()> {
             &tap,
             &sums.unwrap_or_else(|| root().join("dist").join("SHA256SUMS")),
         ),
+        Task::Hardware { only, report } => hardware::run(only, report),
         Task::Version => {
             println!("{}", current_version()?);
             Ok(())

@@ -46,6 +46,11 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   Settings** button that opens the Camera pane of System Settings.
 - On a trackpad, scrolling sideways pans and pinching zooms. Sideways
   scrolling follows the mirrored picture, and Shift makes it finer.
+- `cargo xtask hardware` checks camctl on a real Tiny 2 Lite: it runs
+  the CLI's hardware tests, then walks you through the app checks,
+  judging each from the app's log, the camera's position and the app's
+  wakeups where it can, and writes a Markdown report for the pull
+  request.
 
 ### Changed
 

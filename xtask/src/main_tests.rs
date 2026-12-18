@@ -62,3 +62,27 @@ fn app_builds_and_optionally_runs() {
         }
     ));
 }
+
+#[test]
+fn hardware_runs_both_tiers_unless_told_otherwise() {
+    assert!(matches!(
+        parse(&["hardware"]),
+        Task::Hardware {
+            only: None,
+            report: None
+        }
+    ));
+    assert!(matches!(
+        parse(&["hardware", "--only", "cli", "--report", "out.md"]),
+        Task::Hardware { only: Some(hardware::Tier::Cli), report: Some(r) }
+            if r == std::path::Path::new("out.md")
+    ));
+    assert!(matches!(
+        parse(&["hardware", "--only", "app"]),
+        Task::Hardware {
+            only: Some(hardware::Tier::App),
+            ..
+        }
+    ));
+    assert!(Cli::try_parse_from(["cargo xtask", "hardware", "--only", "both"]).is_err());
+}
