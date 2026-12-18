@@ -366,6 +366,72 @@ fn shutdown_stops_after_the_transfer_in_flight() {
 }
 
 #[test]
+fn finish_returns_while_a_transfer_is_blocked() {
+    let g = gated();
+    g.queue.set(Control::ZoomAbsolute, Value::Int(1));
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.finish();
+    assert_eq!(
+        g.exited.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the worker is still in its transfer"
+    );
+    g.open.send(()).unwrap();
+    assert_eq!(
+        g.exited.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the worker exits on its own once the transfer ends"
+    );
+}
+
+#[test]
+fn finish_sends_every_queued_write_but_no_read() {
+    let g = gated();
+    // Hold a first write, then queue two writes and a read behind it.
+    g.queue.set(Control::ZoomAbsolute, Value::Int(1));
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.set(Control::Gain, Value::Int(3));
+    g.queue.set(Control::ZoomAbsolute, Value::Int(2));
+    g.queue.read(Control::ZoomAbsolute);
+    g.queue.finish();
+    for _ in 0..4 {
+        g.open.send(()).unwrap();
+    }
+    assert_eq!(
+        g.exited.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the worker exits once the writes are out"
+    );
+    assert_eq!(
+        *g.attempts.lock().unwrap(),
+        ["write", "write", "write"],
+        "the queued writes go out; the read is skipped"
+    );
+}
+
+#[test]
+fn finish_completes_a_batch_already_drained() {
+    let g = gated();
+    // Hold a first write, queue a batch of two, let the worker drain it
+    // and start on it, then finish.
+    g.queue.set(Control::ZoomAbsolute, Value::Int(1));
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.set(Control::Gain, Value::Int(3));
+    g.queue.set(Control::ZoomAbsolute, Value::Int(2));
+    g.open.send(()).unwrap();
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.finish();
+    g.open.send(()).unwrap();
+    g.open.send(()).unwrap();
+    assert_eq!(
+        g.exited.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the worker exits once the batch is out"
+    );
+    assert_eq!(*g.attempts.lock().unwrap(), ["write", "write", "write"]);
+}
+
+#[test]
 fn aim_degrees_sends_pan_and_tilt_in_arc_seconds() {
     let (tx, rx) = mpsc::channel();
     let queue = ControlQueue::spawn(accepting_camera(), move |event| {

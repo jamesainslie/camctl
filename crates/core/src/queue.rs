@@ -6,7 +6,7 @@
 //! write in flight plus the final value. Reads queue the same way and run
 //! after the pending writes, so they see the result.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 
@@ -82,28 +82,36 @@ pub enum QueueEvent {
     Read(ReadOutcome),
 }
 
+/// How far the worker has been told to stop, in [`Shared::stop`].
+const RUNNING: u8 = 0;
+/// Send the writes still queued, read nothing more, then exit.
+const FINISHING: u8 = 1;
+/// Send nothing more after the transfer in flight.
+const ABANDONED: u8 = 2;
+
 #[derive(Debug, Default)]
 struct Shared {
     pending: Mutex<Pending>,
     ready: Condvar,
-    /// Set once, when the queue is closed or dropped. The worker reads it
-    /// before every transfer, outside the lock, so a batch already drained
-    /// stops after the transfer in flight.
-    shutdown: AtomicBool,
+    /// [`RUNNING`] until the queue is finished, closed or dropped; it only
+    /// ever rises. The worker reads it before every transfer, outside the
+    /// lock, so an abandoned batch stops after the transfer in flight.
+    stop: AtomicU8,
 }
 
 impl Shared {
-    /// Tell the worker to stop.
-    fn shut_down(&self) {
-        self.shutdown.store(true, Ordering::Release);
+    /// Tell the worker to stop, `how` being [`FINISHING`] or
+    /// [`ABANDONED`].
+    fn stop(&self, how: u8) {
+        self.stop.fetch_max(how, Ordering::AcqRel);
         // Take the lock before notifying: a worker that read the flag as
         // unset is then already waiting, so it cannot miss the wakeup.
         drop(self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         self.ready.notify_one();
     }
 
-    fn is_shut_down(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+    fn stopping(&self) -> u8 {
+        self.stop.load(Ordering::Acquire)
     }
 }
 
@@ -180,17 +188,38 @@ impl ControlQueue {
         self.set(Control::ZoomAbsolute, Value::Int(z));
     }
 
-    /// Stop the worker without waiting for it, for callers that must not
+    /// Stop the worker without waiting for it, abandoning what is queued:
+    /// for a link that no longer works, and for callers that must not
     /// block, such as an async executor's thread.
     ///
     /// The worker finishes the transfer in flight, if any, sends nothing
-    /// more, and exits on its own, releasing the camera; `on_event` may run
-    /// once more for that last transfer. Dropping the queue does the same
-    /// but waits for the worker to exit, up to one transfer's timeout.
+    /// more (not even the rest of a batch it already took), and exits on
+    /// its own, releasing the camera; `on_event` may run once more for that
+    /// last transfer. Dropping the queue does the same but waits for the
+    /// worker to exit, up to one transfer's timeout. To deliver the writes
+    /// already asked for, use [`ControlQueue::finish`].
     pub fn close(mut self) {
-        self.shared.shut_down();
-        // Dropping the handle detaches the worker, so the `Drop` that runs
-        // next has nothing to join.
+        self.detach(ABANDONED);
+    }
+
+    /// Stop the worker without waiting for it, once every write already
+    /// asked for has gone out: for a working link that is being let go,
+    /// so a move the user made (or the pose sent on sleep) still reaches
+    /// the camera.
+    ///
+    /// Reads still queued are skipped, as no one is left to take their
+    /// results. The worker sends the pending writes (at most one per
+    /// control), then exits on its own, releasing the camera; `on_event`
+    /// runs for each of those writes. On a dead link each can take a
+    /// transfer's timeout, all of it on the worker's thread.
+    pub fn finish(mut self) {
+        self.detach(FINISHING);
+    }
+
+    /// Tell the worker to stop `how`, and detach it, so the `Drop` that
+    /// runs next has nothing to join or signal.
+    fn detach(&mut self, how: u8) {
+        self.shared.stop(how);
         drop(self.worker.take());
     }
 
@@ -202,22 +231,26 @@ impl ControlQueue {
 }
 
 impl Drop for ControlQueue {
-    /// Stops the worker and waits for it to exit, which takes up to one
-    /// transfer's timeout when a transfer is in flight. Use
-    /// [`ControlQueue::close`] where blocking is not allowed.
+    /// Stops the worker, abandoning what is queued as
+    /// [`ControlQueue::close`] does, and waits for it to exit, which takes
+    /// up to one transfer's timeout when a transfer is in flight. Use
+    /// [`ControlQueue::close`] or [`ControlQueue::finish`] where blocking
+    /// is not allowed.
     fn drop(&mut self) {
-        self.shared.shut_down();
-        if let Some(worker) = self.worker.take() {
-            // A panic in the worker is already reported by the panic hook;
-            // there is nothing more to do with it while dropping.
-            let _ = worker.join();
-        }
+        // Already closed or finished: the worker is on its own.
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        self.shared.stop(ABANDONED);
+        // A panic in the worker is already reported by the panic hook;
+        // there is nothing more to do with it while dropping.
+        let _ = worker.join();
     }
 }
 
 fn run<T: Transport>(shared: &Shared, camera: &Camera<T>, on_event: &dyn Fn(QueueEvent)) {
     loop {
-        let (writes, reads) = {
+        let (writes, reads, last) = {
             let mut pending = shared
                 .ready
                 .wait_while(
@@ -225,18 +258,20 @@ fn run<T: Transport>(shared: &Shared, camera: &Camera<T>, on_event: &dyn Fn(Queu
                         .pending
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner),
-                    |p| p.is_empty() && !shared.is_shut_down(),
+                    |p| p.is_empty() && shared.stopping() == RUNNING,
                 )
                 .unwrap_or_else(PoisonError::into_inner);
-            if shared.is_shut_down() {
-                return;
+            match shared.stopping() {
+                RUNNING => (pending.drain(), pending.drain_reads(), false),
+                // The last batch: the writes, and no reads.
+                FINISHING => (pending.drain(), Vec::new(), true),
+                _ => return,
             }
-            (pending.drain(), pending.drain_reads())
         };
         // Each transfer can take a full timeout on a dead link, so check
         // before every one rather than once per batch.
         for (control, value) in writes {
-            if shared.is_shut_down() {
+            if shared.stopping() == ABANDONED {
                 return;
             }
             let result = camera.set(control, value);
@@ -246,9 +281,13 @@ fn run<T: Transport>(shared: &Shared, camera: &Camera<T>, on_event: &dyn Fn(Queu
                 result,
             }));
         }
+        if last {
+            return;
+        }
         for control in reads {
-            if shared.is_shut_down() {
-                return;
+            // Finishing or abandoned, nobody wants the value.
+            if shared.stopping() != RUNNING {
+                break;
             }
             let result = camera.get(control);
             on_event(QueueEvent::Read(ReadOutcome { control, result }));
