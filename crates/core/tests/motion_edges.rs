@@ -1,9 +1,17 @@
 //! Edge cases of the motion model: real aiming geometry, hostile input,
 //! and bad ranges from a camera.
 
-use camctl_core::motion::{Fov, Limits, Motion, Rig, Speeds, Stick, cover_offset, drag_stick};
+use camctl_core::motion::{
+    Fov, Limits, Motion, PanDirection, Rig, Speeds, Stick, cover_offset, drag_stick,
+};
 
-fn rig(pan_sign: f64, tilt: f64) -> Rig {
+/// The OBSBOT Tiny 2 Lite's lens: 67.2 degrees horizontal, 1x to 4x zoom.
+const TINY_2_LITE_LENS: Fov = Fov {
+    horizontal_degrees: 67.2,
+    max_zoom_factor: 4.0,
+};
+
+fn rig(pan_direction: PanDirection, tilt: f64) -> Rig {
     Rig {
         pan: 0.0,
         tilt,
@@ -11,7 +19,7 @@ fn rig(pan_sign: f64, tilt: f64) -> Rig {
         pan_limits: Limits::new(-130.0, 130.0),
         tilt_limits: Limits::new(-90.0, 90.0),
         zoom_limits: Limits::new(0.0, 100.0),
-        pan_sign,
+        pan_direction,
     }
 }
 
@@ -28,7 +36,11 @@ fn close(a: f64, b: f64, tolerance: f64) -> bool {
 
 #[test]
 fn a_corner_click_tilts_by_the_true_angle_not_the_vertical_half_field() {
-    let mut m = Motion::new(rig(1.0, 0.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 0.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     let (pan, tilt) = m.aim_at(0.5, -0.5, 16.0 / 9.0).unwrap();
     assert!(close(pan, 33.6, 0.05), "pan {pan}");
     assert!(close(tilt, 17.29, 0.05), "tilt {tilt}");
@@ -36,7 +48,11 @@ fn a_corner_click_tilts_by_the_true_angle_not_the_vertical_half_field() {
 
 #[test]
 fn an_edge_click_with_the_camera_tilted_pans_further_and_lowers_the_tilt() {
-    let mut m = Motion::new(rig(1.0, 30.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 30.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     let (pan, tilt) = m.aim_at(0.5, 0.0, 16.0 / 9.0).unwrap();
     assert!(close(pan, 37.5, 0.1), "pan {pan}");
     assert!(close(tilt, 24.6, 0.1), "tilt {tilt}");
@@ -44,7 +60,11 @@ fn an_edge_click_with_the_camera_tilted_pans_further_and_lowers_the_tilt() {
 
 #[test]
 fn uvc_signed_cameras_pan_right_for_positive_values() {
-    let mut m = Motion::new(rig(1.0, 0.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 0.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     m.set_stick(Stick {
         right: 1.0,
         ..Stick::default()
@@ -57,7 +77,11 @@ fn uvc_signed_cameras_pan_right_for_positive_values() {
 
 #[test]
 fn reversing_a_drag_reverses_at_once() {
-    let mut m = Motion::new(rig(1.0, 0.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 0.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     m.set_stick(Stick {
         right: 1.0,
         ..Stick::default()
@@ -76,7 +100,11 @@ fn reversing_a_drag_reverses_at_once() {
 
 #[test]
 fn infinite_or_nan_time_steps_are_ignored() {
-    let mut m = Motion::new(rig(1.0, 0.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 0.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     m.set_stick(Stick {
         right: 1.0,
         ..Stick::default()
@@ -88,7 +116,11 @@ fn infinite_or_nan_time_steps_are_ignored() {
 
 #[test]
 fn non_finite_sync_values_are_ignored() {
-    let mut m = Motion::new(rig(1.0, 0.0), SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(
+        rig(PanDirection::RightPositive, 0.0),
+        SPEEDS,
+        TINY_2_LITE_LENS,
+    );
     m.sync(f64::NAN, 10.0, f64::INFINITY);
     let r = m.rig();
     assert!(close(r.pan, 0.0, 0.0) && close(r.tilt, 10.0, 0.0) && close(r.zoom, 0.0, 0.0));
@@ -104,9 +136,9 @@ fn bad_ranges_from_a_camera_are_sorted_or_refused() {
 
 #[test]
 fn an_inverted_range_never_panics() {
-    let mut r = rig(1.0, 0.0);
+    let mut r = rig(PanDirection::RightPositive, 0.0);
     r.tilt_limits = Limits::new(10.0, -10.0);
-    let mut m = Motion::new(r, SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(r, SPEEDS, TINY_2_LITE_LENS);
     m.set_stick(Stick {
         up: 1.0,
         ..Stick::default()
@@ -117,9 +149,9 @@ fn an_inverted_range_never_panics() {
 
 #[test]
 fn a_zoom_outside_its_range_does_not_flip_the_aim() {
-    let mut r = rig(1.0, 0.0);
+    let mut r = rig(PanDirection::RightPositive, 0.0);
     r.zoom = -50.0;
-    let mut m = Motion::new(r, SPEEDS, Fov::OBSBOT_TINY_2_LITE);
+    let mut m = Motion::new(r, SPEEDS, TINY_2_LITE_LENS);
     assert!(m.zoom_factor() >= 1.0);
     let (pan, _) = m.aim_at(0.5, 0.0, 16.0 / 9.0).unwrap();
     assert!(pan > 0.0);

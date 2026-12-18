@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 camctl-uvc.workspace = true
+camctl-core.workspace = true
 nusb = "0.2.8"
 thiserror.workspace = true
 

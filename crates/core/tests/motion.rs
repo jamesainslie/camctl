@@ -5,7 +5,13 @@
     reason = "clamped positions are exact by design, and the tick counts are small"
 )]
 
-use camctl_core::motion::{Fov, Limits, Motion, Rig, Speeds, Stick, mirror_offset};
+use camctl_core::motion::{Fov, Limits, Motion, PanDirection, Rig, Speeds, Stick, mirror_offset};
+
+/// The OBSBOT Tiny 2 Lite's lens: 67.2 degrees horizontal, 1x to 4x zoom.
+const TINY_2_LITE_LENS: Fov = Fov {
+    horizontal_degrees: 67.2,
+    max_zoom_factor: 4.0,
+};
 
 fn rig() -> Rig {
     Rig {
@@ -16,7 +22,7 @@ fn rig() -> Rig {
         tilt_limits: Limits::new(-90.0, 90.0),
         zoom_limits: Limits::new(0.0, 100.0),
         // The OBSBOT Tiny 2 Lite turns left for positive pan.
-        pan_sign: -1.0,
+        pan_direction: PanDirection::LeftPositive,
     }
 }
 
@@ -30,7 +36,7 @@ fn speeds() -> Speeds {
 }
 
 fn motion() -> Motion {
-    Motion::new(rig(), speeds(), Fov::OBSBOT_TINY_2_LITE)
+    Motion::new(rig(), speeds(), TINY_2_LITE_LENS)
 }
 
 /// Run `seconds` of 30 Hz ticks.

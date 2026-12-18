@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 camctl-uvc.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 # Without the default fork and timeout features: the properties are pure and

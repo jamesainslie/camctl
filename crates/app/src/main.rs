@@ -13,7 +13,7 @@ mod system;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use camctl_capture::{Follow, Showing};
+use camctl_core::selection::{Follow, Showing};
 use futures::StreamExt;
 use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
@@ -184,7 +184,7 @@ fn choose_camera(unique_id: &str, cx: &mut App) {
 }
 
 /// Replace the preview with a fresh one, which opens the camera to show
-/// now (see `camctl_capture::pick_camera`). The old camera stops first,
+/// now (see `camctl_core::selection::pick_camera`). The old camera stops first,
 /// off the UI thread, so nothing of its state (its controls, position,
 /// dead handles) carries over, except sleep: each camera's is remembered
 /// and handed to the next preview that opens it. `show` brings the window
@@ -227,7 +227,7 @@ fn reopen_preview(handle: AnyWindowHandle, preview: Entity<Preview>, show: bool,
 fn camera_to_show() -> Option<String> {
     let devices = camctl_capture::devices();
     let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
-    camctl_capture::pick_camera(&ids, prefs::camera().as_deref())
+    camctl_core::selection::pick_camera(&ids, prefs::camera().as_deref())
         .and_then(|i| ids.get(i).map(|id| (*id).to_owned()))
 }
 
@@ -334,7 +334,7 @@ fn follow_devices(cx: &mut App) {
         healthy: shown.camera_id().is_some(),
         reconnected: target.as_ref().is_some_and(|t| connected.contains(t)),
     };
-    if camctl_capture::follow(&ids, prefs::camera().as_deref(), showing) == Follow::Reopen {
+    if camctl_core::selection::follow(&ids, prefs::camera().as_deref(), showing) == Follow::Reopen {
         events::record(&format!(
             "cameras changed ({} connected); reopening the preview",
             ids.len()

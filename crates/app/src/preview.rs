@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use camctl_capture::policy::Want;
 use camctl_capture::{Authorization, Frame, Session};
 use camctl_core::health::{ControlHealth, Verdict, reconnect_delay};
+use camctl_core::identity::UsbIdentity;
 use camctl_core::motion::{
     Limits, Motion, Rig, Speeds, Stick, Targets, cover_offset, drag_stick, mirror_offset,
 };
@@ -167,7 +168,7 @@ pub struct Preview {
     controls_gen: u64,
     /// The camera's USB identity, when it has one: what to reopen when the
     /// control link dies.
-    identity: Option<(u32, u16, u16)>,
+    identity: Option<UsbIdentity>,
     health: ControlHealth,
     /// Failed tries at opening USB control in a row, and the try under way.
     control_attempts: u32,
@@ -236,7 +237,7 @@ fn degrees(v: f64) -> String {
 /// Pan in degrees for the readout, positive towards the right of the
 /// picture: the camera's right, or its left when the picture is mirrored.
 fn shown_pan(rig: &Rig, mirrored: bool) -> f64 {
-    let right = rig.pan * rig.pan_sign;
+    let right = rig.pan * rig.pan_direction.sign();
     if mirrored { -right } else { right }
 }
 
@@ -439,7 +440,7 @@ impl Preview {
         trace("open_camera");
         let devices = camctl_capture::devices();
         let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
-        let Some(device) = camctl_capture::pick_camera(&ids, self.preferred.as_deref())
+        let Some(device) = camctl_core::selection::pick_camera(&ids, self.preferred.as_deref())
             .and_then(|i| devices.get(i))
         else {
             self.status = Status::NoCamera;
@@ -452,7 +453,7 @@ impl Preview {
             return;
         }
         cx.emit(PreviewEvent::Camera(device.unique_id.clone().into()));
-        self.identity = camctl_capture::usb_identity(&device.unique_id);
+        self.identity = device.usb_identity();
         if self.identity.is_some() {
             self.remembered = crate::prefs::pose(&device.unique_id);
             trace("open_controls");
@@ -782,8 +783,9 @@ impl Preview {
             self.zoom = None;
             self.zoom_events = None;
         }
-        self.motion = Some(Motion::new(rig, SPEEDS, quirks::fov(vendor_id, product_id)));
-        self.sleep_tilt = quirks::sleep_tilt(vendor_id, product_id);
+        let quirks = quirks::quirks(vendor_id, product_id);
+        self.motion = Some(Motion::new(rig, SPEEDS, quirks.fov));
+        self.sleep_tilt = quirks.sleep_tilt;
         self.health = ControlHealth::default();
         self.last_zoom_sent = None;
         // The camera may have reset itself (re-enumerated, say) since the
@@ -1857,7 +1859,13 @@ fn read_control(
 
 /// Find, open and read the USB camera at `identity`. Blocking; call from a
 /// background task. The error says why, for the log.
-fn open_usb_camera((location, vid, pid): (u32, u16, u16)) -> Result<(UsbCamera, Initial), String> {
+fn open_usb_camera(
+    UsbIdentity {
+        location,
+        vendor_id: vid,
+        product_id: pid,
+    }: UsbIdentity,
+) -> Result<(UsbCamera, Initial), String> {
     let cameras = camctl_usb::list_cameras().map_err(|e| crate::events::describe(&e))?;
     let info = cameras
         .iter()
@@ -1871,7 +1879,7 @@ fn open_usb_camera((location, vid, pid): (u32, u16, u16)) -> Result<(UsbCamera, 
         pan_limits: Limits::new(0.0, 0.0),
         tilt_limits: Limits::new(0.0, 0.0),
         zoom_limits: Limits::new(0.0, 0.0),
-        pan_sign: quirks::pan_sign(vid),
+        pan_direction: quirks::quirks(vid, pid).pan,
     };
     // Fail only when nothing the camera has answered (as opposed to
     // refused): the link is not working yet, a camera still waking, say,
@@ -2090,6 +2098,7 @@ impl Render for Preview {
 #[cfg(test)]
 mod tests {
     use super::{Limits, Pose, Rig, Sleep, degrees, pose_to_keep, shown_pan};
+    use camctl_core::motion::PanDirection;
 
     fn rig() -> Rig {
         Rig {
@@ -2099,7 +2108,7 @@ mod tests {
             pan_limits: Limits::new(-130.0, 130.0),
             tilt_limits: Limits::new(-90.0, 90.0),
             zoom_limits: Limits::new(0.0, 100.0),
-            pan_sign: -1.0,
+            pan_direction: PanDirection::LeftPositive,
         }
     }
 

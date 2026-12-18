@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
+use camctl_core::identity::UsbIdentity;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
@@ -107,16 +108,23 @@ pub fn request_access(done: impl Fn(bool) + Send + Sync + 'static) {
 pub struct Device {
     inner: Retained<AVCaptureDevice>,
     /// AVFoundation's unique ID; for UVC cameras it encodes the USB location
-    /// and VID/PID (see [`crate::usb_identity`]).
+    /// and VID/PID (see [`Device::usb_identity`]).
     pub unique_id: String,
     pub name: String,
 }
 
 impl Device {
+    /// The USB camera's identity read from its unique ID, or `None` for a
+    /// camera that is not on USB.
+    #[must_use]
+    pub fn usb_identity(&self) -> Option<UsbIdentity> {
+        UsbIdentity::from_unique_id(&self.unique_id)
+    }
+
     /// USB or built-in, from the shape of its unique ID.
     #[must_use]
     pub fn kind(&self) -> DeviceKind {
-        if crate::usb_identity(&self.unique_id).is_some() {
+        if self.usb_identity().is_some() {
             DeviceKind::Usb
         } else {
             DeviceKind::BuiltIn
