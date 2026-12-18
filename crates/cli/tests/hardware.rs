@@ -12,9 +12,18 @@
 //! pan and tilt until an app opens its video. `CAMCTL_HW_CAMERA` names
 //! another camera, as `-c` takes it; by default the suite drives the first
 //! camera whose USB IDs are 3564:fef9. Each test puts the camera back as it
-//! found it, even when it fails. Lines starting `hw-note:` and `hw-skip:`
+//! found it, even when it fails, and fails if the camera does not end up
+//! pointing and zoomed as it was. Lines starting `hw-note:` and `hw-skip:`
 //! in a test's output say what it saw and what did not apply (run with
 //! `--show-output` to see them for passing tests).
+//!
+//! The tests share one camera, so they must run one at a time. Before a
+//! test changes anything it writes the camera's starting state to
+//! `CAMCTL_HW_SNAPSHOT` (by default `hardware-snapshot.json` in Cargo's
+//! `target/tmp`), and deletes it once the camera is back. A run killed
+//! before then (Ctrl-C skips every `Drop`) leaves the snapshot: the next
+//! test replays it first, and `restore_from_snapshot` replays it alone,
+//! as `cargo xtask hardware` does after an interrupted run.
 //!
 //! The ordinary tests here check the helpers, which need no camera, and
 //! the two behaviours that need none either: `list` with no camera, and
@@ -22,7 +31,6 @@
 
 mod hw;
 
-use std::thread;
 use std::time::Duration;
 
 use camctl_uvc::Control;
@@ -83,7 +91,9 @@ fn list_prints_one_line_per_camera_and_exits_0_even_with_none() {
 #[test]
 fn dump_descriptor_to_a_terminal_exits_2_before_looking_for_a_camera() {
     let run = rig::run_on_terminal(&["dump-descriptor"]);
-    run.expect_code(2).expect_stderr("redirect it to a file");
+    run.expect_code(2)
+        .expect_stderr("redirect it to a file")
+        .expect_no_stdout();
 }
 
 // ---------------------------------------------------------------------
@@ -113,11 +123,41 @@ fn list_prints_the_documented_json_and_text_for_the_camera() {
     assert_eq!(text.text().lines().count(), rig.cameras.len());
 }
 
+/// Read-only commands whose output tells one camera from another, in
+/// the order they are tried: what a selector picked is checked by them.
+const PROBES: [&[&str]; 2] = [&["--json", "formats"], &["dump-descriptor"]];
+
+/// `camctl -c LOCATION PROBE`'s output, `None` when it fails.
+fn probe_output(camera: &json::Listed, probe: &[&str]) -> Option<Vec<u8>> {
+    let mut args = vec!["-c".to_owned(), camera.location_text()];
+    args.extend(probe.iter().map(|a| (*a).to_owned()));
+    let run = rig::run(&args);
+    (run.code == Some(0)).then_some(run.stdout)
+}
+
+/// The first of [`PROBES`] whose output for `cameras[me]` no other camera
+/// gives, if any: cameras of one model may give identical outputs to
+/// all of them, and then no output shows which camera a selector picked.
+fn telling_probe(cameras: &[json::Listed], me: usize) -> Option<&'static [&'static str]> {
+    PROBES.into_iter().find(|probe| {
+        let outputs: Vec<_> = cameras.iter().map(|c| probe_output(c, probe)).collect();
+        outputs.get(me).is_some_and(Option::is_some) && pick::stands_out(&outputs, me)
+    })
+}
+
 #[test]
 #[ignore = "needs an OBSBOT Tiny 2 Lite; run cargo xtask hardware"]
 fn every_selector_form_picks_the_camera() {
     let rig = Rig::new();
-    let want = rig.ok(&["--json", "formats"]);
+    let me = rig.cameras.iter().position(|c| c == &rig.camera).unwrap();
+    let probe = telling_probe(&rig.cameras, me).map(|p| (p, probe_output(&rig.camera, p)));
+    if probe.is_none() {
+        skip(&format!(
+            "another connected camera gives the same {} as {}, so which camera -c picks cannot be told",
+            PROBES.map(|p| p.join(" ")).join(" and "),
+            rig.camera.name
+        ));
+    }
     for form in Form::ALL {
         let selector = match pick::selector(form, &rig.camera, &rig.cameras) {
             Ok(selector) => selector,
@@ -127,12 +167,16 @@ fn every_selector_form_picks_the_camera() {
             }
         };
         // Before the command and, as -c is global, after it.
-        let before = rig::run(&["-c", &selector, "--json", "formats"]);
-        assert_eq!(
-            before.expect_code(0).text(),
-            want,
-            "-c {selector} picked another camera"
-        );
+        if let Some((probe, want)) = &probe {
+            let mut args = vec!["-c", selector.as_str()];
+            args.extend(probe.iter());
+            let before = rig::run(&args);
+            assert_eq!(
+                &Some(before.expect_code(0).stdout.clone()),
+                want,
+                "-c {selector} picked another camera"
+            );
+        }
         rig::run(&["get", "zoom", "-c", &selector]).expect_code(0);
         rig::run(&["-c", &selector, "list"]).expect_code(0);
         note(&format!(
@@ -156,11 +200,22 @@ fn a_name_that_is_part_of_another_picks_its_own_camera() {
         skip("no two connected cameras have overlapping names");
         return;
     };
-    let by_location = rig::run(&["-c", &short.location_text(), "--json", "formats"]);
-    let by_name = rig::run(&["-c", &short.name, "--json", "formats"]);
+    let Some(probe) = telling_probe(&[short.clone(), long.clone()], 0) else {
+        skip(&format!(
+            "{} and {} give the same {}, so which one -c picks cannot be told",
+            short.name,
+            long.name,
+            PROBES.map(|p| p.join(" ")).join(" and ")
+        ));
+        return;
+    };
+    let by_location = probe_output(short, probe);
+    let mut args = vec!["-c", short.name.as_str()];
+    args.extend(probe);
+    let by_name = rig::run(&args);
     assert_eq!(
-        by_name.expect_code(0).text(),
-        by_location.expect_code(0).text(),
+        Some(by_name.expect_code(0).stdout.clone()),
+        by_location,
         "-c {:?} did not pick {} over {}",
         short.name,
         short.name,
@@ -424,11 +479,15 @@ fn point_20_0_turns_right_where_the_camera_counts_pan_left() {
 fn point_by_turns_from_where_the_camera_points() {
     let rig = Rig::new();
     rig.ok(&["point", "0", "0"]);
-    rig.aim_at(aim(0.0, 0.0));
-    rig.ok(&["point", "--by", "5", "-3"]);
-    rig.aim_at(aim(5.0, -3.0));
-    rig.ok(&["point", "--by", "-5", "+3"]);
-    rig.aim_at(aim(0.0, 0.0));
+    // Each --by turns from where the camera settled, which may be a
+    // degree off the aim it was sent, so each target is the settled
+    // aim plus the turn.
+    let mut at = rig.aim_at(aim(0.0, 0.0));
+    for (by, (right, up)) in [(["5", "-3"], (5.0, -3.0)), (["-5", "+3"], (-5.0, 3.0))] {
+        rig.ok(&["point", "--by", by[0], by[1]]);
+        let (from_right, from_up) = (at.right.unwrap(), at.up.unwrap());
+        at = rig.aim_at(aim(from_right + right, from_up + up));
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -440,6 +499,7 @@ fn point_by_turns_from_where_the_camera_points() {
 fn pan_tilt_move_for_stops_by_itself() {
     let rig = Rig::new();
     let start = rig.base_pose();
+    let from = rig.pose();
     let run = rig.camctl(&["set", "pan-tilt-move", "1,5,0,0", "--for", "500ms"]);
     run.expect_code(0);
     assert!(
@@ -447,7 +507,7 @@ fn pan_tilt_move_for_stops_by_itself() {
         "{}",
         run.describe()
     );
-    let end = rig.assert_stopped("pan-tilt-move --for 500ms");
+    let end = rig.assert_stopped("pan-tilt-move --for 500ms", &run, from);
     assert!(
         !rig::same_aim(&start, &end, rig::STILL),
         "the camera never moved: {end:?}"
@@ -459,6 +519,7 @@ fn pan_tilt_move_for_stops_by_itself() {
 fn zoom_move_for_stops_by_itself() {
     let rig = Rig::new();
     let start = rig.base_pose();
+    let from = rig.pose();
     let run = rig.camctl(&["set", "zoom-move", "1,3", "--for", "500ms"]);
     run.expect_code(0);
     assert!(
@@ -466,7 +527,7 @@ fn zoom_move_for_stops_by_itself() {
         "{}",
         run.describe()
     );
-    let end = rig.assert_stopped("zoom-move --for 500ms");
+    let end = rig.assert_stopped("zoom-move --for 500ms", &run, from);
     if rig::same_aim(&start, &end, rig::STILL) {
         note("zoom-move 1,3 for 500ms did not change the zoom by a whole unit");
     }
@@ -514,6 +575,10 @@ fn relative_moves_follow_the_uvc_direction_conventions() {
     assert!(wrong.is_empty(), "against the UVC conventions: {wrong:#?}");
 }
 
+/// How long a started move may take to show: camctl's start-up and the
+/// first reads, on a loaded machine.
+const SEEN_TO_MOVE: Duration = Duration::from_secs(10);
+
 /// Start a timed move, wait for it to show, send `signals`, and check
 /// camctl stops the camera and exits `code` saying `words`.
 fn signalled_move(
@@ -525,10 +590,17 @@ fn signalled_move(
 ) {
     let rig = Rig::new();
     let start = rig.base_pose();
+    let from = rig.pose();
     let mut running = rig.spawn(args, false);
-    // Once the camera moves, camctl is catching signals and waiting.
-    if !rig.moved_from(&start, Duration::from_secs(3)) {
-        note(&format!("{} showed no movement within 3 s", args.join(" ")));
+    // Once the camera moves, camctl is catching signals and waiting. A
+    // signal sent before then could find camctl without its handler,
+    // killing it with the camera left moving, so none is sent.
+    if !rig.moved_from(&start, SEEN_TO_MOVE) {
+        fail(&format!(
+            "{} showed no movement within {} s, so no signal was sent",
+            args.join(" "),
+            SEEN_TO_MOVE.as_secs()
+        ));
     }
     // Back to back, as a quick double Ctrl-C sends them. A later one may
     // find camctl already gone.
@@ -550,7 +622,7 @@ fn signalled_move(
         "the move was not cut short: {}",
         run.describe()
     );
-    rig.assert_stopped(&args.join(" "));
+    rig.assert_stopped(&args.join(" "), &run, from);
 }
 
 #[test]
@@ -605,10 +677,16 @@ fn sighup_during_a_timed_move_stops_it_and_exits_129() {
 #[ignore = "needs an OBSBOT Tiny 2 Lite; run cargo xtask hardware"]
 fn an_ignored_sigint_lets_the_timed_move_run_to_its_end_and_stop() {
     let rig = Rig::new();
-    rig.base_pose();
+    let start = rig.base_pose();
+    let from = rig.pose();
     // As after `trap '' INT` in the shell.
     let mut running = rig.spawn(&["set", "zoom-move", "1,3", "--for", "2s"], true);
-    thread::sleep(Duration::from_millis(500));
+    // Once the zoom moves, camctl has set up its signal handling, so the
+    // SIGINT below tests whether it kept the ignored disposition.
+    assert!(
+        rig.moved_from(&start, SEEN_TO_MOVE),
+        "zoom-move 1,3 --for 2s did not move the zoom"
+    );
     assert!(
         running.signal(libc::SIGINT),
         "camctl exited before the SIGINT"
@@ -620,7 +698,7 @@ fn an_ignored_sigint_lets_the_timed_move_run_to_its_end_and_stop() {
         "cut short: {}",
         run.describe()
     );
-    rig.assert_stopped("zoom-move 1,3 --for 2s with SIGINT ignored");
+    rig.assert_stopped("zoom-move 1,3 --for 2s with SIGINT ignored", &run, from);
 }
 
 #[test]
@@ -750,7 +828,9 @@ fn dump_descriptor_matches_the_tiny_2_lite_fixture() {
 fn dump_descriptor_to_a_terminal_exits_2_with_the_camera_connected() {
     let rig = Rig::new();
     let run = rig::run_on_terminal(&rig.args(&["dump-descriptor"]));
-    run.expect_code(2).expect_stderr("redirect it to a file");
+    run.expect_code(2)
+        .expect_stderr("redirect it to a file")
+        .expect_no_stdout();
 }
 
 // ---------------------------------------------------------------------
@@ -786,7 +866,7 @@ fn sleep_then_wake_returns_to_the_pose_camctl_app_saved() {
                 && (zoom - pose.zoom).abs() <= NEAR
         },
         &hw::settle::Policy::position(rig::SETTLE),
-        thread::sleep,
+        &mut hw::settle::Wall::start(),
     );
     if let Err(e) = back {
         let now = rig.read_aim();
@@ -801,5 +881,29 @@ fn sleep_then_wake_returns_to_the_pose_camctl_app_saved() {
                 ""
             }
         ));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Crash recovery.
+// ---------------------------------------------------------------------
+
+/// Put the camera back from the snapshot a killed run left, if there is
+/// one. `cargo xtask hardware` runs this alone after the suite is
+/// interrupted, because a test binary killed by Ctrl-C runs no `Drop`.
+#[test]
+#[ignore = "needs an OBSBOT Tiny 2 Lite; run cargo xtask hardware"]
+fn restore_from_snapshot() {
+    let path = rig::snapshot_path();
+    match rig::replay_snapshot() {
+        Ok(true) => note(&format!(
+            "put the camera back from the snapshot {}",
+            path.display()
+        )),
+        Ok(false) => note(&format!(
+            "there is no snapshot at {}, so there was nothing to put back",
+            path.display()
+        )),
+        Err(e) => fail(&e),
     }
 }

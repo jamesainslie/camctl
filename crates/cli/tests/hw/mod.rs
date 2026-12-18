@@ -7,6 +7,7 @@ pub mod pick;
 pub mod restore;
 pub mod rig;
 pub mod settle;
+pub mod snapshot;
 
 /// camctl's own reading of the poses camctl.app saves, so the suite reads
 /// them exactly as `camctl wake` does.

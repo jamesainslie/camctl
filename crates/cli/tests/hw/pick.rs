@@ -195,6 +195,18 @@ pub fn overlapping_names(cameras: &[Listed]) -> Option<(&Listed, &Listed)> {
     })
 }
 
+/// Whether the output at `me` differs from every other in `outputs` (one
+/// per connected camera), so a selector's pick can be checked by it.
+/// Cameras of one model give identical outputs, and then it cannot.
+pub fn stands_out<T: PartialEq>(outputs: &[T], me: usize) -> bool {
+    outputs.get(me).is_some_and(|mine| {
+        outputs
+            .iter()
+            .enumerate()
+            .all(|(i, other)| i == me || other != mine)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +332,16 @@ mod tests {
         // used as a name.
         let lone = vec![camera(0, "2 Cam", (1, 2), 1), camera(1, "Cam", (1, 3), 2)];
         assert_eq!(selector(Form::Name, &lone[0], &lone).unwrap(), "2 Cam");
+    }
+
+    #[test]
+    fn an_output_stands_out_only_when_no_other_camera_gives_it() {
+        assert!(stands_out(&["tiny"], 0));
+        assert!(stands_out(&["brio", "tiny"], 1));
+        assert!(!stands_out(&["tiny", "brio", "tiny"], 0));
+        assert!(!stands_out(&["tiny", "brio", "tiny"], 2));
+        assert!(stands_out(&["tiny", "brio", "tiny"], 1));
+        // Out of range is never standing out.
+        assert!(!stands_out(&["tiny"], 1));
     }
 }
