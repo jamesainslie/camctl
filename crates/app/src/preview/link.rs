@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use camctl_core::health::{ControlHealth, Verdict, reconnect_delay};
 use camctl_core::identity::UsbIdentity;
 use camctl_core::motion::Speeds;
-use camctl_core::pose_keeper::{Effects, Link};
+use camctl_core::pose_keeper::Link;
 use camctl_core::probe::{ProbeError, Probed, Retry, probe};
 use camctl_core::{ControlQueue, QueueEvent, ReadOutcome, WriteOutcome, quirks};
 use camctl_usb::{UsbError, UsbTransport};
@@ -186,20 +186,6 @@ fn answered(error: &CameraError) -> bool {
         // Whatever else may come is not known to have reached the camera.
         _ => false,
     }
-}
-
-/// What to carry out of [`PoseKeeper::write_failed`]'s effects for a
-/// write that failed: the read back only when the camera `answered` (see
-/// [`Assessment::WriteFailed`]) and the stream is `live`. Before its first
-/// frame a camera may still report the pose it slept in, which must not be
-/// adopted, let alone kept, as the sync reads are not either.
-///
-/// [`PoseKeeper::write_failed`]: camctl_core::pose_keeper::PoseKeeper::write_failed
-pub(super) fn read_back(mut fx: Effects, answered: bool, live: bool) -> Effects {
-    if !(answered && live) {
-        fx.reads.clear();
-    }
-    fx
 }
 
 /// Where the link is.
@@ -511,8 +497,9 @@ impl Preview {
     ///
     /// Every result also says whether the control link still works; a dead
     /// one is reopened. A write that failed on a link that still works
-    /// leaves the rig where the write was meant to send the camera, so the
-    /// camera is read back at once and the readout follows it.
+    /// leaves the rig where the write was meant to send the camera, so a
+    /// live camera that answered it is read back at once and the readout
+    /// follows it.
     pub(super) fn on_queue_event(
         &mut self,
         event: QueueEvent,
@@ -536,7 +523,8 @@ impl Preview {
                 return;
             }
             Assessment::WriteFailed { control, answered } => {
-                let fx = read_back(self.keeper.write_failed(control), answered, self.is_live());
+                let read_back = answered && self.is_live();
+                let fx = self.keeper.write_failed(control, read_back);
                 let _ = self.run_effects(fx, cx);
             }
             Assessment::ReadFailed => {}
@@ -564,8 +552,6 @@ mod tests {
 
     use camctl_core::health::{ControlHealth, reconnect_delay};
     use camctl_core::identity::UsbIdentity;
-    use camctl_core::pose::Pose;
-    use camctl_core::pose_keeper::Effects;
     use camctl_core::probe::ProbeError;
     use camctl_core::{ControlQueue, QueueEvent};
     use camctl_core::{ReadOutcome, WriteOutcome};
@@ -577,7 +563,7 @@ mod tests {
 
     use super::{
         Assessment, Attempts, ControlLink, LinkError, LinkState, LinkStatus, MAX_CONTROL_ATTEMPTS,
-        Next, assess, hint, read_back,
+        Next, assess, hint,
     };
 
     const TINY2_LITE: &[u8] =
@@ -791,29 +777,6 @@ mod tests {
         // Lost in transit: a read would most likely be lost too.
         assert!(!answered(failed(TransportError::Timeout)));
         assert!(!answered(failed(TransportError::Other("busy".into()))));
-    }
-
-    fn reading_back() -> Effects {
-        Effects {
-            reads: vec![Control::PanTiltAbsolute],
-            persist: Some(Pose {
-                pan: 1.0,
-                tilt: 2.0,
-                zoom: 3.0,
-            }),
-            ..Effects::default()
-        }
-    }
-
-    #[test]
-    fn a_failed_write_is_read_back_only_from_a_live_camera_that_answered() {
-        assert_eq!(read_back(reading_back(), true, true), reading_back());
-        // Before its first frame a camera may report the pose it slept in.
-        let fx = read_back(reading_back(), true, false);
-        assert!(fx.reads.is_empty());
-        assert_eq!(fx.persist, reading_back().persist, "the rest stands");
-        // A read after a timeout costs another timeout.
-        assert!(read_back(reading_back(), false, true).reads.is_empty());
     }
 
     #[test]

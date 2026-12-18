@@ -447,12 +447,17 @@ impl PoseKeeper {
 
     /// A write of `control` failed without costing the link. The rig has
     /// already moved to where the write was meant to send the camera, so
-    /// read the camera back at once (no need to wait for [`SETTLE`]: it
-    /// did not move) and let [`PoseKeeper::read`] put the rig where the
-    /// camera really points. A failed zoom also counts as unsent, so the
-    /// same unit goes out again. Only pan and tilt, and zoom, for what the
-    /// camera can do, and only on a working link.
-    pub fn write_failed(&mut self, control: Control) -> Effects {
+    /// when `read_back` is set, read the camera back at once (no need to
+    /// wait for [`SETTLE`]: it did not move) and let [`PoseKeeper::read`]
+    /// put the rig where the camera really points. Set `read_back` only
+    /// when the camera answered the write (it refused it, or it was never
+    /// sent) and the stream is live, as before its first frame a camera
+    /// may still report the pose it slept in. Without it no read is asked
+    /// for, so a read still pending from before the write stays untrusted.
+    /// A failed zoom counts as unsent either way, so the same unit goes
+    /// out again. Only pan and tilt, and zoom, for what the camera can do,
+    /// and only on a working link.
+    pub fn write_failed(&mut self, control: Control, read_back: bool) -> Effects {
         let mut fx = Effects::default();
         if self.connection != Connection::Up {
             return fx;
@@ -462,8 +467,10 @@ impl PoseKeeper {
             Control::ZoomAbsolute if self.can_zoom => self.last_zoom_sent = None,
             _ => return fx,
         }
-        self.read_epoch = Some(self.writes);
-        fx.reads.push(control);
+        if read_back {
+            self.read_epoch = Some(self.writes);
+            fx.reads.push(control);
+        }
         fx
     }
 
