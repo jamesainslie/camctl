@@ -26,6 +26,69 @@ use crate::pose::Pose;
 /// halfway.
 pub const SETTLE: Duration = Duration::from_millis(1500);
 
+/// How long a pose sent to a camera that has just woken is held against
+/// what the camera reads back. A Tiny 2 Lite plugged in, or waking from
+/// its own sleep, runs a sweep of its own for about 10 s that ignores the
+/// pose and ends at centre. Within this window a read elsewhere sends the
+/// pose again rather than being adopted (and then kept, so the next launch
+/// would restore centre). After it, the camera is followed wherever it is.
+pub const RESTORE_WINDOW: Duration = Duration::from_secs(20);
+
+/// How near a read must come to a held pose to count as there: the camera
+/// reports whole degrees and zoom units.
+const THERE: f64 = 1.5;
+
+/// A pose sent to a camera that has just woken, until the camera reads
+/// back there, the user moves it, or [`RESTORE_WINDOW`] passes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Holding {
+    /// Pan and tilt still to be read back, in degrees, camera sign.
+    aim: Option<(f64, f64)>,
+    /// Zoom still to be read back, in the camera's units.
+    zoom: Option<f64>,
+    /// When the camera is followed again, wherever it is.
+    until: Instant,
+    /// A read came back elsewhere: send the pose again at the next sync.
+    resend: bool,
+}
+
+impl Holding {
+    /// Whether a read of `control` agrees with the pose held. What it
+    /// agrees on is no longer held; a read that disagrees asks for the
+    /// pose to go out again. Reads of anything not held agree.
+    fn there(&mut self, control: Control, value: &Value) -> bool {
+        let near = |want: f64, got: f64| (want - got).abs() <= THERE;
+        let agrees = match (control, value) {
+            (Control::PanTiltAbsolute, v) => match (self.aim, v.pan_tilt_degrees()) {
+                (Some((pan, tilt)), Some((p, t))) => {
+                    let here = near(pan, p) && near(tilt, t);
+                    if here {
+                        self.aim = None;
+                    }
+                    here
+                }
+                _ => true,
+            },
+            (Control::ZoomAbsolute, &Value::Int(z)) => match self.zoom {
+                Some(want) => {
+                    #[expect(clippy::cast_precision_loss, reason = "zoom units are small integers")]
+                    let here = near(want, z as f64);
+                    if here {
+                        self.zoom = None;
+                    }
+                    here
+                }
+                None => true,
+            },
+            _ => true,
+        };
+        if !agrees {
+            self.resend = true;
+        }
+        agrees
+    }
+}
+
 /// Whether the user has put the camera to sleep.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sleep {
@@ -127,6 +190,8 @@ pub struct PoseKeeper {
     /// The zoom unit last sent or read, so a slow zoom that rounds to the
     /// same unit for several ticks is written once.
     last_zoom_sent: Option<i64>,
+    /// A pose just sent to a waking camera, held against reads.
+    holding: Option<Holding>,
 }
 
 /// Where the camera points, to open it there next time: the rig while
@@ -171,6 +236,7 @@ impl PoseKeeper {
             last_write: now,
             read_epoch: None,
             last_zoom_sent: None,
+            holding: None,
         }
     }
 
@@ -267,6 +333,8 @@ impl PoseKeeper {
         self.motion = Some(Motion::new(rig, link.speeds, link.fov));
         self.sleep_tilt = link.sleep_tilt;
         self.last_zoom_sent = None;
+        // A new link starts over: a pose to hold goes out again below.
+        self.holding = None;
         // The camera may have reset itself (re-enumerated, say) since the
         // last link: only a read, or a pose sent once it is awake, says
         // where it points now.
@@ -293,6 +361,7 @@ impl PoseKeeper {
                 if live {
                     self.sleep = Sleep::Awake;
                     self.pose_known = true;
+                    self.hold(zoom.is_some(), now);
                 }
             }
             Sleep::Awake => {}
@@ -332,6 +401,7 @@ impl PoseKeeper {
             self.sleep = Sleep::Awake;
             self.pose_known = true;
             self.resend(zoom.is_some(), &mut fx, now);
+            self.hold(zoom.is_some(), now);
         }
         fx
     }
@@ -362,6 +432,8 @@ impl PoseKeeper {
         if self.is_asleep() {
             return fx;
         }
+        // Parking moves it away on purpose.
+        self.holding = None;
         // Stop held motion whatever the camera can do: parking only
         // happens for a camera that aims.
         if let Some(motion) = self.motion.as_mut() {
@@ -415,6 +487,8 @@ impl PoseKeeper {
     /// zoom that rounds to the unit last sent or read is not sent again.
     pub fn send(&mut self, targets: Targets, now: Instant) -> Effects {
         let mut fx = Effects::default();
+        // The user moved it: where they sent it wins over a pose held.
+        self.holding = None;
         self.send_into(targets, &mut fx, now);
         fx
     }
@@ -429,6 +503,24 @@ impl PoseKeeper {
             persist: self.remember(),
             ..Effects::default()
         };
+        if self.holding.is_some_and(|h| now >= h.until) {
+            self.holding = None;
+        }
+        if let Some(h) = self.holding.as_mut()
+            && h.resend
+            && self.connection == Connection::Up
+        {
+            h.resend = false;
+            let targets = Targets {
+                pan_tilt: h.aim,
+                zoom: h.zoom,
+            };
+            if targets.zoom.is_some() {
+                self.last_zoom_sent = None;
+            }
+            // The read waits for this write to settle.
+            self.send_into(targets, &mut fx, now);
+        }
         if live
             && !ticking
             && self.connection == Connection::Up
@@ -492,6 +584,19 @@ impl PoseKeeper {
         };
         if motion.is_active() {
             return fx;
+        }
+        if !self
+            .holding
+            .as_mut()
+            .is_none_or(|h| h.there(control, value))
+        {
+            return fx;
+        }
+        if self
+            .holding
+            .is_some_and(|h| h.aim.is_none() && h.zoom.is_none())
+        {
+            self.holding = None;
         }
         let rig = *motion.rig();
         match (control, value) {
@@ -573,6 +678,23 @@ impl PoseKeeper {
     /// Send the rig's pan and tilt again, and its zoom too if `zoom`, for
     /// what the camera can do. The zoom goes out even if it went before: a
     /// camera waking from its own sleep may have dropped it.
+    /// Hold the rig's pan and tilt, and its zoom too if `zoom`, as just
+    /// sent to a waking camera, against reads for [`RESTORE_WINDOW`] from
+    /// `now`. Only what the camera can do is held.
+    fn hold(&mut self, zoom: bool, now: Instant) {
+        let Some(r) = self.rig().copied() else {
+            return;
+        };
+        let aim = self.can_aim.then_some((r.pan, r.tilt));
+        let zoom = (zoom && self.can_zoom).then_some(r.zoom);
+        self.holding = (aim.is_some() || zoom.is_some()).then(|| Holding {
+            aim,
+            zoom,
+            until: now.checked_add(RESTORE_WINDOW).unwrap_or(now),
+            resend: false,
+        });
+    }
+
     fn resend(&mut self, zoom: bool, fx: &mut Effects, now: Instant) {
         let Some(r) = self.rig().copied() else {
             return;

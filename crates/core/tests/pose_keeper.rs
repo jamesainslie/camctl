@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use camctl_core::motion::{Fov, Limits, PanDirection, Rig, Speeds, Stick, Targets};
 use camctl_core::pose::Pose;
-use camctl_core::pose_keeper::{Effects, Link, PoseKeeper, SETTLE, Sleep, pose_to_keep};
+use camctl_core::pose_keeper::{
+    Effects, Link, PoseKeeper, RESTORE_WINDOW, SETTLE, Sleep, pose_to_keep,
+};
 use camctl_uvc::{Control, Value};
 
 fn rig() -> Rig {
@@ -789,6 +791,142 @@ fn reads_of_other_controls_or_shapes_are_ignored() {
         k.read(Control::Brightness, &Value::Int(3), false),
         Effects::default()
     );
+}
+
+// --- Holding a restored pose -----------------------------------------------
+
+/// A keeper that restored [`KEPT`] to a camera now awake and streaming:
+/// the pose has gone out with the first frame at `t0`.
+fn restored(t0: Instant) -> PoseKeeper {
+    let mut k = PoseKeeper::new(Sleep::Awake, t0);
+    k.recall(Some(KEPT));
+    let _ = k.controls_ready(link(), false, t0);
+    let fx = k.first_frame(t0);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+    k
+}
+
+/// Ask for a read at `now` and answer it with the camera at `pan`, `tilt`
+/// and `z`.
+fn read_back(k: &mut PoseKeeper, now: Instant, pan: f64, tilt: f64, z: i64) -> Effects {
+    let fx = k.sync_due(now, true, false);
+    assert_eq!(
+        fx.reads,
+        vec![Control::PanTiltAbsolute, Control::ZoomAbsolute],
+        "a read is due at {now:?}"
+    );
+    let a = k.read(Control::PanTiltAbsolute, &pan_tilt_read(pan, tilt), false);
+    let b = k.read(Control::ZoomAbsolute, &Value::Int(z), false);
+    Effects {
+        adopted: a.adopted.or(b.adopted),
+        ..fx
+    }
+}
+
+#[test]
+fn a_restore_the_camera_overrode_is_sent_again_not_kept() {
+    // Replugged or waking from its own sleep, a Tiny 2 Lite runs a sweep
+    // of its own that ignores the restore and ends at centre.
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let t1 = t0 + SETTLE;
+    let fx = read_back(&mut k, t1, 0.0, 0.0, 0);
+    assert_eq!(fx.adopted, None, "centre is not adopted");
+    assert_eq!(pan_tilt(&k), (20.0, -10.0));
+    assert_eq!(k.rig().map(|r| r.zoom), Some(55.0));
+
+    // The next sync sends the pose again, and keeps nothing new: the
+    // remembered pose is never replaced by where the sweep left it.
+    let t2 = t1 + Duration::from_secs(2);
+    let fx = k.sync_due(t2, true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+    assert_eq!(fx.reads, vec![], "the resend needs time to settle");
+    assert_eq!(fx.persist, None);
+    assert_eq!(k.remembered(), Some(KEPT));
+
+    // Once the camera reads back there, it is confirmed...
+    let t3 = t2 + SETTLE;
+    let fx = read_back(&mut k, t3, 20.0, -10.0, 55);
+    assert!(fx.adopted.is_some());
+    assert_eq!(k.sync_due(t3, true, false).writes, vec![]);
+    // ...and after that the camera is followed as before, wherever it goes.
+    let t4 = t3 + SETTLE;
+    let fx = read_back(&mut k, t4, 3.0, 1.0, 10);
+    assert!(fx.adopted.is_some());
+    assert_eq!(pan_tilt(&k), (3.0, 1.0));
+}
+
+#[test]
+fn a_restore_read_back_where_it_was_sent_needs_no_resend() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    // Whole degrees, as the camera reports them, count as there.
+    let fx = read_back(&mut k, t0 + SETTLE, 20.0, -11.0, 55);
+    assert!(fx.adopted.is_some());
+    assert_eq!(pan_tilt(&k), (20.0, -11.0));
+    assert_eq!(k.sync_due(t0 + SETTLE * 2, true, false).writes, vec![]);
+}
+
+#[test]
+fn a_camera_that_never_gets_there_is_followed_once_the_window_closes() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let late = t0 + RESTORE_WINDOW;
+    let fx = read_back(&mut k, late, 0.0, 0.0, 0);
+    assert!(fx.adopted.is_some());
+    assert_eq!(pan_tilt(&k), (0.0, 0.0));
+    assert_eq!(k.sync_due(late + SETTLE, true, false).writes, vec![]);
+}
+
+#[test]
+fn moving_the_camera_ends_the_restore() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let t1 = t0 + Duration::from_millis(200);
+    let _ = move_to(&mut k, 5.0, 5.0, t1);
+    // Where the user sent it, or wherever it went, is followed: the old
+    // pose is not forced back.
+    let fx = read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 55);
+    assert!(fx.adopted.is_some());
+    assert_eq!(pan_tilt(&k), (0.0, 0.0));
+    assert_eq!(k.sync_due(t1 + SETTLE * 2, true, false).writes, vec![]);
+}
+
+#[test]
+fn sleeping_ends_the_restore() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let _ = k.sleep(t0 + Duration::from_millis(200));
+    let _ = k.wake(t0 + Duration::from_millis(400));
+    // Waking aims at the restored pose once more and waits for a frame.
+    assert_eq!(
+        k.sync_due(t0 + Duration::from_millis(400) + SETTLE, true, false)
+            .writes,
+        vec![]
+    );
+}
+
+#[test]
+fn controls_opened_while_streaming_hold_the_restore_too() {
+    let t0 = Instant::now();
+    let mut k = PoseKeeper::new(Sleep::Awake, t0);
+    k.recall(Some(KEPT));
+    let _ = k.controls_ready(link(), true, t0);
+    let fx = read_back(&mut k, t0 + SETTLE, 0.0, 0.0, 0);
+    assert_eq!(fx.adopted, None);
+    let fx = k.sync_due(t0 + SETTLE * 2, true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+}
+
+#[test]
+fn a_pose_read_while_streaming_on_its_own_is_not_held() {
+    // Nothing was restored: a camera opened with no remembered pose is
+    // followed from its first read, as before.
+    let t0 = Instant::now();
+    let mut k = streaming(t0);
+    let fx = read_back(&mut k, t0 + SETTLE * 2, 7.0, 8.0, 9);
+    assert!(fx.adopted.is_some());
+    assert_eq!(pan_tilt(&k), (7.0, 8.0));
 }
 
 // --- Keeping the pose ------------------------------------------------------

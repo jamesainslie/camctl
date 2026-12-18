@@ -100,6 +100,17 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ### Fixed
 
+- camctl.app points the camera back where it was after the camera is
+  plugged in again or wakes from its own sleep, rather than forgetting
+  the pose. A Tiny 2 Lite runs a sweep of its own then that ignores the
+  restored pose and ends at centre, and camctl read centre back and
+  saved it, so every later launch restored centre too. For 20 seconds
+  after it wakes, camctl now sends the pose again until the camera
+  reads back there, unless you move it.
+- A debug build of camctl.app no longer aborts when a camera is
+  unplugged. Checking the disconnected device's class tripped objc2's
+  message check, and the panic could not unwind through AppKit. A
+  notification handler that panics now drops its event instead.
 - After a pan, tilt or zoom the camera refused, the position readout
   goes back to where the camera points at once, instead of up to two
   seconds later.
