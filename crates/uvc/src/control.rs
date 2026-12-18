@@ -6,15 +6,23 @@
 /// Which kind of UVC unit a control belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitKind {
+    /// The camera terminal (an input terminal of type `ITT_CAMERA`): the
+    /// optics and sensor, so exposure, focus, iris, zoom, pan, tilt and
+    /// roll.
     CameraTerminal,
+    /// The processing unit: image adjustments applied after capture, such
+    /// as brightness, white balance and digital zoom.
     ProcessingUnit,
 }
 
 /// Width of a scalar control on the wire. UVC only uses these three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
+    /// One byte (`b` fields in the UVC tables).
     One,
+    /// Two bytes, little-endian (`w` fields).
     Two,
+    /// Four bytes, little-endian (`dw` fields).
     Four,
 }
 
@@ -34,7 +42,12 @@ impl Width {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// One little-endian integer.
-    Scalar { width: Width, signed: bool },
+    Scalar {
+        /// Bytes on the wire.
+        width: Width,
+        /// Whether the integer is two's complement signed.
+        signed: bool,
+    },
     /// On/off, one byte.
     Bool,
     /// One byte holding one of a fixed set of values.
@@ -71,12 +84,17 @@ impl Shape {
 /// Static facts about a control from the UVC 1.1 specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlSpec {
+    /// The unit that implements the control, which picks the unit id
+    /// requests are sent to.
     pub unit: UnitKind,
     /// Control selector (high byte of wValue).
     pub selector: u8,
     /// Bit in the unit descriptor's bmControls that advertises it.
     pub bit: u8,
+    /// Wire layout of the control's value, which also fixes `wLength`.
     pub shape: Shape,
+    /// Short human-readable name, used for display (see the `Display`
+    /// impl of [`Control`]). Not stable; use [`Control::key`] to persist.
     pub name: &'static str,
 }
 
@@ -287,8 +305,13 @@ controls! {
 /// Where to send requests for one control on one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlAddress {
+    /// `bUnitID` (or `bTerminalID`) of the unit implementing the control;
+    /// the high byte of `wIndex`.
     pub unit_id: u8,
+    /// `bInterfaceNumber` of the video control interface; the low byte of
+    /// `wIndex`.
     pub interface: u8,
+    /// Control selector; the high byte of `wValue`.
     pub selector: u8,
 }
 

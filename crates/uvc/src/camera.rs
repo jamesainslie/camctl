@@ -9,15 +9,26 @@ use crate::value::{Value, ValueError};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CameraError {
+    /// The camera's descriptors do not advertise this control (its unit is
+    /// missing or its `bmControls` bit is clear). Nothing was sent.
     #[error("{0} is not supported by this camera")]
     Unsupported(Control),
+    /// The transport failed one request for the control. A
+    /// [`TransportError::Stall`] here usually means the camera refuses the
+    /// request in its current mode, such as setting focus while auto focus
+    /// is on.
     #[error("{control}: {code} failed")]
     Request {
+        /// The control the request addressed.
         control: Control,
+        /// The request that failed.
         code: RequestCode,
+        /// What the transport reported.
         #[source]
         source: TransportError,
     },
+    /// A value to set does not fit the control's wire shape, or the bytes
+    /// the camera answered with do not decode. For a set, nothing was sent.
     #[error(transparent)]
     Value(#[from] ValueError),
 }
@@ -27,9 +38,14 @@ pub enum CameraError {
 /// controls; auto-exposure mode, for one, reports its modes in `GET_RES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlRange {
+    /// The `GET_MIN` answer: the smallest settable value.
     pub min: Option<Value>,
+    /// The `GET_MAX` answer: the largest settable value.
     pub max: Option<Value>,
+    /// The `GET_RES` answer: the step between settable values, or for
+    /// [`Control::AeMode`] the bitmap of supported modes.
     pub step: Option<Value>,
+    /// The `GET_DEF` answer: the factory default.
     pub default: Option<Value>,
 }
 
@@ -38,6 +54,8 @@ pub struct ControlRange {
 pub struct ControlInfo(u8);
 
 impl ControlInfo {
+    /// The raw `GET_INFO` byte, including bits this type has no accessor
+    /// for.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
@@ -77,6 +95,11 @@ pub struct Camera<T> {
 }
 
 impl<T: Transport> Camera<T> {
+    /// A camera described by `topology` (from [`parse_configuration`]
+    /// on the same device) and reached through `transport`. Pass `&t` to
+    /// keep ownership of the transport.
+    ///
+    /// [`parse_configuration`]: crate::parse_configuration
     #[must_use]
     pub fn new(topology: Topology, transport: T) -> Self {
         Camera {
@@ -85,11 +108,14 @@ impl<T: Transport> Camera<T> {
         }
     }
 
+    /// What the descriptors say the camera has: units, advertised
+    /// controls and streaming formats.
     #[must_use]
     pub fn topology(&self) -> &Topology {
         &self.topology
     }
 
+    /// The transport requests go through.
     #[must_use]
     pub fn transport(&self) -> &T {
         &self.transport
