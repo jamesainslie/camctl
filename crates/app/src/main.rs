@@ -2,15 +2,18 @@
 
 mod assets;
 mod away;
+mod devices;
 mod events;
 mod instance;
+mod lifecycle;
 mod native;
+mod notify;
 mod prefs;
 mod preview;
 mod status_item;
 mod system;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use camctl_core::selection::{Follow, Showing};
@@ -23,6 +26,8 @@ use gpui_kit::{
 };
 use objc2::MainThreadMarker;
 
+use crate::devices::{DeviceFollower, Tick};
+use crate::lifecycle::Phase;
 use crate::preview::{Preview, PreviewEvent, Sleep};
 use crate::status_item::StatusEvent;
 use crate::system::SystemEvent;
@@ -41,34 +46,28 @@ const DEVICES_SETTLE: Duration = Duration::from_secs(1);
 const SHOWN_CAMERA_SETTLE: Duration = Duration::from_secs(4);
 
 /// App-wide state: the preview window and the menu bar icon.
-#[expect(clippy::struct_excessive_bools, reason = "independent app state flags")]
 struct Shell {
     preview: Option<(AnyWindowHandle, Entity<Preview>)>,
     status: status_item::StatusItem,
     live_events: Option<Subscription>,
+    /// Keeps the menu's Show or Hide Preview title in step with whether
+    /// the preview window can be seen.
+    window_events: Option<Subscription>,
     /// Screen saver running, screen locked.
     saver: bool,
     locked: bool,
-    /// A camera switch is waiting for the old camera to stop.
-    switching: bool,
+    /// Running, switching cameras, or quitting.
+    phase: Phase,
     /// Previews whose camera had not stopped when switching away from it.
     /// Dropping one would block the UI until the camera stopped, so each
     /// is kept until it does.
     stuck: Vec<Entity<Preview>>,
-    /// Bumped on each camera connect or disconnect; the preview follows
-    /// the cameras once it stops changing.
-    device_events: u64,
-    /// When the cameras will have been still long enough to follow.
-    settle_until: Instant,
-    /// Cameras that connected since the preview last followed, by unique
-    /// ID: the shown one among them came back with dead handles.
-    connected: BTreeSet<String>,
+    /// When the preview follows the cameras after they change.
+    devices: DeviceFollower,
     /// Each camera's sleep when its preview was last replaced, by unique
     /// ID, so a camera asleep when it went away (or was switched from)
     /// is still asleep when it is shown again.
     sleeps: HashMap<String, Sleep>,
-    /// Quit is under way: nothing may open a camera.
-    quitting: bool,
     _away: away::AwayWatch,
     _system: system::SystemWatch,
 }
@@ -125,13 +124,35 @@ fn show_preview(cx: &mut App) {
     if !alive {
         if let Some((handle, preview)) = open_preview(cx) {
             adopt_preview(handle, preview, cx);
+            follow_visibility(handle, cx);
         } else {
             let shell = cx.global_mut::<Shell>();
             shell.preview = None;
             shell.live_events = None;
+            shell.window_events = None;
+            shell.status.set_preview_shown(false);
         }
     }
     cx.activate(true);
+}
+
+/// Title the menu's preview item for whether the preview window `handle`
+/// can be seen, now and as that changes. The window outlives the previews
+/// swapped into it, so this follows the window, not a preview.
+fn follow_visibility(handle: AnyWindowHandle, cx: &mut App) {
+    let watched = handle.update(cx, |_, window, cx| {
+        let shown = window.is_visible();
+        let subscription = window.observe_window_visibility(|visibility, _, cx| {
+            if let Some(shell) = cx.try_global::<Shell>() {
+                shell.status.set_preview_shown(visibility.is_visible());
+            }
+        });
+        if let Some(shell) = cx.try_global::<Shell>() {
+            shell.status.set_preview_shown(shown);
+        }
+        subscription
+    });
+    cx.global_mut::<Shell>().window_events = watched.ok();
 }
 
 /// Make `preview` the one the menu bar icon follows.
@@ -168,7 +189,7 @@ fn choose_camera(unique_id: &str, cx: &mut App) {
     prefs::set_camera(unique_id);
     let shell = cx.global::<Shell>();
     // The switch under way opens whichever camera was chosen last.
-    if shell.switching {
+    if shell.phase.is_switching() {
         return;
     }
     let Some((handle, preview)) = shell.preview.clone() else {
@@ -190,13 +211,12 @@ fn choose_camera(unique_id: &str, cx: &mut App) {
 /// and handed to the next preview that opens it. `show` brings the window
 /// forward, for a reopen the user asked for.
 fn reopen_preview(handle: AnyWindowHandle, preview: Entity<Preview>, show: bool, cx: &mut App) {
-    if cx.global::<Shell>().quitting {
-        return;
-    }
     let old = preview.read(cx);
     let left = old.target_id().map(|id| (id.to_owned(), old.sleep_state()));
     let shell = cx.global_mut::<Shell>();
-    shell.switching = true;
+    if !shell.phase.begin_switch() {
+        return;
+    }
     if let Some((id, sleep)) = left {
         shell.sleeps.insert(id, sleep);
     }
@@ -242,13 +262,13 @@ fn replace_preview(
 ) {
     let next = camera_to_show();
     let shell = cx.global_mut::<Shell>();
-    shell.switching = false;
+    shell.phase.end_switch();
     if !stopped {
         events::record("the old camera has not stopped; keeping its preview");
         shell.stuck.push(old);
     }
     // Quitting stopped the old camera; nothing new may start.
-    if shell.quitting {
+    if shell.phase.is_quitting() {
         return;
     }
     let away = shell.saver || shell.locked;
@@ -272,36 +292,26 @@ fn replace_preview(
     }
 }
 
-/// Follow the cameras once they have stopped changing for `settle`.
-/// A later event can push the wait out but never cut it short, so the
-/// shown camera keeps its longer grace when a wake or another camera's
-/// event follows its disconnect.
+/// Follow the cameras once they have stopped changing for `settle` (see
+/// [`DeviceFollower::on_event`] for how events combine).
 fn devices_changed(settle: Duration, cx: &mut App) {
-    let shell = cx.global_mut::<Shell>();
-    shell.device_events += 1;
-    shell.settle_until = shell.settle_until.max(Instant::now() + settle);
-    let event = shell.device_events;
-    wait_for_devices(event, cx);
+    let now = Instant::now();
+    if let Some(until) = cx.global_mut::<Shell>().devices.on_event(now, settle) {
+        wait_for_devices(until, cx);
+    }
 }
 
-/// Follow the cameras at `settle_until`, unless another event came since
-/// `event`.
-fn wait_for_devices(event: u64, cx: &mut App) {
-    let wait = cx
-        .global::<Shell>()
-        .settle_until
-        .saturating_duration_since(Instant::now());
+/// Follow the cameras at `until`, or later if another event pushed the
+/// wait out meanwhile.
+fn wait_for_devices(until: Instant, cx: &mut App) {
+    let wait = until.saturating_duration_since(Instant::now());
     cx.spawn(async move |cx| {
         cx.background_executor().timer(wait).await;
         cx.update(|cx| {
-            let shell = cx.global::<Shell>();
-            if shell.device_events != event {
-                return;
-            }
-            if Instant::now() < shell.settle_until {
-                wait_for_devices(event, cx);
-            } else {
-                follow_devices(cx);
+            let tick = cx.global_mut::<Shell>().devices.on_timer(Instant::now());
+            match tick {
+                Tick::WaitUntil(until) => wait_for_devices(until, cx),
+                Tick::Follow => follow_devices(cx),
             }
         });
     })
@@ -312,15 +322,16 @@ fn wait_for_devices(event: u64, cx: &mut App) {
 /// it shows went away or came back, or the camera it should show (the
 /// chosen one, or a USB camera over the built-in) arrived.
 fn follow_devices(cx: &mut App) {
-    if cx.global::<Shell>().quitting {
-        return;
+    match cx.global::<Shell>().phase {
+        Phase::Quitting => return,
+        Phase::Switching => {
+            // Look again once the switch is done.
+            devices_changed(DEVICES_SETTLE, cx);
+            return;
+        }
+        Phase::Running => {}
     }
-    if cx.global::<Shell>().switching {
-        // Look again once the switch is done.
-        devices_changed(DEVICES_SETTLE, cx);
-        return;
-    }
-    let connected = std::mem::take(&mut cx.global_mut::<Shell>().connected);
+    let connected = cx.global_mut::<Shell>().devices.take_connected();
     // No window yet: the preview picks a camera when it opens.
     let Some((handle, preview)) = cx.global::<Shell>().preview.clone() else {
         return;
@@ -359,7 +370,7 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
                 id.as_deref().unwrap_or("?")
             ));
             if let Some(id) = id {
-                cx.global_mut::<Shell>().connected.insert(id);
+                cx.global_mut::<Shell>().devices.connected(id);
             }
             devices_changed(DEVICES_SETTLE, cx);
         }
@@ -380,11 +391,11 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
         SystemEvent::Woke => {
             events::record("the Mac woke");
             let shell = cx.global::<Shell>();
-            if shell.quitting {
+            if shell.phase.is_quitting() {
                 return;
             }
             // USB handles may be dead before any transfer says so.
-            if !shell.switching
+            if !shell.phase.is_switching()
                 && let Some((_, preview)) = shell.preview.clone()
             {
                 preview.update(cx, |p, cx| p.reconnect_controls("the Mac woke", cx));
@@ -403,7 +414,7 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
 fn quit(cx: &mut App) {
     events::record("quitting");
     // Nothing may open a camera from here on.
-    cx.global_mut::<Shell>().quitting = true;
+    cx.global_mut::<Shell>().phase.quit();
     let Some((_, preview)) = cx.global::<Shell>().preview.clone() else {
         cx.quit();
         return;
@@ -440,7 +451,7 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
         }
         StatusEvent::ChooseCamera(unique_id) => choose_camera(&unique_id, cx),
         StatusEvent::Reconnect => {
-            if cx.global::<Shell>().switching {
+            if cx.global::<Shell>().phase.is_switching() {
                 return;
             }
             events::record("reconnect asked for from the menu");
@@ -451,7 +462,7 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
         }
         StatusEvent::ToggleSleep => {
             // Mid-switch, the preview is the closing one.
-            if cx.global::<Shell>().switching {
+            if cx.global::<Shell>().phase.is_switching() {
                 return;
             }
             if let Some((_, preview)) = cx.global::<Shell>().preview.clone() {
@@ -533,15 +544,13 @@ fn main() {
                 preview: None,
                 status,
                 live_events: None,
+                window_events: None,
                 saver: false,
                 locked: false,
-                switching: false,
+                phase: Phase::Running,
                 stuck: Vec::new(),
-                device_events: 0,
-                settle_until: Instant::now(),
-                connected: BTreeSet::new(),
+                devices: DeviceFollower::default(),
                 sleeps: HashMap::new(),
-                quitting: false,
                 _away: away,
                 _system: system,
             });

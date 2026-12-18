@@ -6,9 +6,8 @@
 //!
 //! A second launch asks the running one to show its preview, then quits.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 /// Held while this process is the one camctl.
@@ -33,16 +32,12 @@ pub fn acquire(path: &Path) -> io::Result<Option<InstanceLock>> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    // SAFETY: flock takes a file descriptor and flags; the descriptor is
-    // open (we own `file`) for the whole call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(InstanceLock { _file: file }));
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        Ok(None)
-    } else {
-        Err(error)
+    // An exclusive advisory lock (flock on macOS), released when `file`
+    // closes, so also when the process dies.
+    match file.try_lock() {
+        Ok(()) => Ok(Some(InstanceLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -65,6 +60,17 @@ mod tests {
             acquire(&path).unwrap().is_some(),
             "free again once released"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_made_is_an_error_not_another_holder() {
+        let dir = std::env::temp_dir().join(format!("camctl-instance-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A plain file where the lock's directory should be.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        assert!(acquire(&blocker.join("instance.lock")).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
