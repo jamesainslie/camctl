@@ -5,6 +5,7 @@ mod away;
 mod events;
 mod instance;
 mod native;
+mod notify;
 mod prefs;
 mod preview;
 mod status_item;
