@@ -1,0 +1,611 @@
+//! The capture session: opening it off the UI thread, starting and
+//! stopping it as the window comes and goes, watching it for stalls, and
+//! rebuilding one that is stuck.
+//!
+//! AVFoundation's device setup can take a while (and, with a misbehaving
+//! camera, hang), so sessions open on their own capture queue through
+//! [`Session::open`] and arrive back on the main thread. A session's
+//! `Drop` waits for its capture queue, so one is only ever dropped here
+//! once that queue is known to be idle: after `when_idle` fired, or just
+//! after it opened.
+
+use std::time::Duration;
+
+use camctl_capture::policy::Want;
+use camctl_capture::{CaptureError, Device, Frame, Opened, Session};
+use dispatch2::MainThreadBound;
+use futures::channel::mpsc::UnboundedSender;
+use futures::channel::oneshot;
+use futures::future::{Either, select};
+use gpui_kit::{Context, Task};
+use objc2::MainThreadMarker;
+
+use super::{Preview, PreviewEvent, Status, trace};
+
+/// A stream that delivers no frame for this long, at its start or later,
+/// is restarted.
+const STALL_AFTER: Duration = Duration::from_secs(4);
+/// Restarts before giving up: a quick stop and start, then rebuilds.
+pub(super) const MAX_RESTARTS: u32 = 3;
+/// How long a rebuild waits for the old session to finish stopping.
+const IDLE_WITHIN: Duration = Duration::from_secs(5);
+/// The format to ask the camera for.
+const WANT: Want = Want {
+    width: 960,
+    height: 540,
+    max_width: 1920,
+};
+
+/// Where the capture session is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamPhase {
+    /// No session, or one that is not streaming.
+    Stopped,
+    /// A session is being opened on its capture queue.
+    Opening,
+    /// Streaming, or starting to.
+    Running,
+    /// A stuck session was stopped and is being waited for, to be
+    /// replaced. `streaming` is whether it still counts as streaming: no
+    /// pause has come in meanwhile.
+    Rebuilding { streaming: bool },
+    /// Shut down for another camera: nothing may start the camera again.
+    /// `awaiting_open` while a session asked for before the shutdown has
+    /// yet to arrive.
+    Closing { awaiting_open: bool },
+}
+
+/// What a liveness check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stall {
+    /// Frames arrived since the last check.
+    Flowing,
+    /// No frames: stop and start the session (`restart` of
+    /// [`MAX_RESTARTS`]).
+    Restart { restart: u32 },
+    /// Still no frames after that: replace the session.
+    Rebuild { restart: u32 },
+    /// No frames after every restart: stop and say so.
+    GiveUp,
+}
+
+/// Frames delivered at the last liveness check, and the restarts tried
+/// for the current stall.
+#[derive(Debug, Default)]
+pub(super) struct Watch {
+    delivered: u64,
+    restarts: u32,
+}
+
+impl Watch {
+    /// Start watching a stream that has delivered `delivered` frames so
+    /// far. Restarts for a stall under way carry on.
+    pub(super) fn arm(&mut self, delivered: u64) {
+        self.delivered = delivered;
+    }
+
+    /// A pause interrupted the stall: its restarts start afresh.
+    pub(super) fn forget_restarts(&mut self) {
+        self.restarts = 0;
+    }
+
+    /// Check a stream that has now delivered `delivered` frames.
+    pub(super) fn check(&mut self, delivered: u64) -> Stall {
+        if delivered > self.delivered {
+            self.delivered = delivered;
+            self.restarts = 0;
+            return Stall::Flowing;
+        }
+        if self.restarts >= MAX_RESTARTS {
+            self.restarts = 0;
+            return Stall::GiveUp;
+        }
+        self.restarts += 1;
+        if self.restarts == 1 {
+            Stall::Restart {
+                restart: self.restarts,
+            }
+        } else {
+            Stall::Rebuild {
+                restart: self.restarts,
+            }
+        }
+    }
+}
+
+/// Which camera to open a session for.
+enum Source {
+    /// The camera just picked: the first open.
+    Device(Device),
+    /// The same camera again, looked up afresh (it may have reconnected).
+    Again(String),
+}
+
+/// The capture side of a preview.
+pub(super) struct Stream {
+    pub(super) phase: StreamPhase,
+    pub(super) session: Option<Session>,
+    /// The capture device, kept so a stuck session can be rebuilt.
+    pub(super) device: Option<Device>,
+    /// The camera to open, by unique ID, when it is connected.
+    preferred: Option<String>,
+    /// The frame on screen.
+    pub(super) frame: Option<Frame>,
+    /// Whether the picture on screen is mirrored: set from the session
+    /// each shown frame came from, so input follows what the user sees.
+    pub(super) mirrored: bool,
+    /// Poked by the capture queue when a frame is waiting.
+    wake: UnboundedSender<()>,
+    watch: Watch,
+    /// The liveness timer, while streaming.
+    watchdog: Option<Task<()>>,
+    /// Waits for a session opening on its capture queue.
+    opening: Option<Task<()>>,
+    /// Waits for a stuck session to stop before replacing it.
+    rebuild: Option<Task<()>>,
+    /// Shut down while a session was opening: these fire once it has
+    /// arrived and been released.
+    closed: Vec<oneshot::Sender<()>>,
+}
+
+impl Stream {
+    /// No session yet. `wake` is poked from the capture queue whenever a
+    /// frame is waiting to be taken.
+    pub(super) fn new(preferred: Option<String>, wake: UnboundedSender<()>) -> Self {
+        Stream {
+            phase: StreamPhase::Stopped,
+            session: None,
+            device: None,
+            preferred,
+            frame: None,
+            mirrored: false,
+            wake,
+            watch: Watch::default(),
+            watchdog: None,
+            opening: None,
+            rebuild: None,
+            closed: Vec::new(),
+        }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.phase == StreamPhase::Running
+    }
+
+    pub(super) fn is_closing(&self) -> bool {
+        matches!(self.phase, StreamPhase::Closing { .. })
+    }
+
+    /// Whether there is a capture session, or one on its way.
+    pub(super) fn has_camera(&self) -> bool {
+        self.session.is_some() || self.phase == StreamPhase::Opening
+    }
+
+    /// Start a stopped session. Returns whether it started: not without a
+    /// session, while one is opening or being rebuilt (the rebuild starts
+    /// the new one itself), or once closing.
+    pub(super) fn start(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if self.phase != StreamPhase::Stopped {
+            return false;
+        }
+        session.start_fresh();
+        self.phase = StreamPhase::Running;
+        true
+    }
+
+    /// Stop streaming: the camera light goes off and the watchdog stops.
+    /// Returns whether it was streaming.
+    pub(super) fn stop(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        match self.phase {
+            StreamPhase::Running => {
+                session.stop();
+                self.phase = StreamPhase::Stopped;
+            }
+            // Already stopped by the rebuild.
+            StreamPhase::Rebuilding { streaming: true } => {
+                self.phase = StreamPhase::Rebuilding { streaming: false };
+            }
+            _ => return false,
+        }
+        self.watchdog = None;
+        // A stall interrupted by a pause starts its restarts afresh.
+        self.watch.forget_restarts();
+        // Don't show a stale picture when the window comes back.
+        self.frame = None;
+        true
+    }
+
+    /// Stop for good. `stopped` fires once the capture queue is idle, so
+    /// the preview can then be dropped without blocking.
+    pub(super) fn close(&mut self, stopped: oneshot::Sender<()>) {
+        let awaiting_open = matches!(
+            self.phase,
+            StreamPhase::Opening
+                | StreamPhase::Closing {
+                    awaiting_open: true
+                }
+        );
+        self.phase = StreamPhase::Closing { awaiting_open };
+        self.watchdog = None;
+        self.frame = None;
+        if let Some(session) = &self.session {
+            session.stop();
+            session.when_idle(move || {
+                let _ = stopped.send(());
+            });
+        } else if awaiting_open {
+            self.closed.push(stopped);
+        } else {
+            let _ = stopped.send(());
+        }
+    }
+}
+
+impl Preview {
+    /// Pick the camera to show and open a session for it.
+    pub(super) fn open_camera(&mut self, cx: &mut Context<Self>) {
+        if self.stream.is_closing() {
+            return;
+        }
+        trace("open_camera");
+        let devices = camctl_capture::devices();
+        let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
+        let Some(device) =
+            camctl_core::selection::pick_camera(&ids, self.stream.preferred.as_deref())
+                .and_then(|i| devices.get(i))
+        else {
+            self.set_status(Status::NoCamera, cx);
+            return;
+        };
+        self.device_name = device.name.clone().into();
+        trace(&format!("camera {} [{}]", device.name, device.unique_id));
+        self.stream.device = Some(device.clone());
+        self.open_session(Source::Device(device.clone()), cx);
+        cx.notify();
+    }
+
+    /// Open a session off the UI thread; it arrives in `session_opened`.
+    /// Replacing the task drops a session that arrives for it late, on
+    /// this thread, which is safe: its queue has just gone idle.
+    fn open_session(&mut self, source: Source, cx: &mut Context<Self>) {
+        let first = matches!(source, Source::Device(_));
+        let wake = self.stream.wake.clone();
+        let wake = move || {
+            let _ = wake.unbounded_send(());
+        };
+        let (tx, rx) = oneshot::channel::<MainThreadBound<Result<Opened, CaptureError>>>();
+        let done = move |opened: Result<Opened, CaptureError>| {
+            // `Session::open` calls this on the main thread, which the
+            // session must stay on; the binding lets it travel through
+            // the channel without leaving.
+            if let Some(mtm) = MainThreadMarker::new() {
+                let _ = tx.send(MainThreadBound::new(opened, mtm));
+            } else {
+                trace("a capture session arrived off the main thread; dropped");
+            }
+        };
+        match source {
+            Source::Device(device) => Session::open(device, WANT, wake, done),
+            Source::Again(unique_id) => Session::open_unique_id(unique_id, WANT, wake, done),
+        }
+        self.stream.phase = StreamPhase::Opening;
+        self.stream.opening = Some(cx.spawn(async move |this, cx| {
+            let Ok(opened) = rx.await else {
+                return;
+            };
+            // Entity tasks run on the main thread, like `done`. Were it
+            // otherwise, dropping the binding hands the session back to
+            // the main thread to drop.
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let opened = opened.into_inner(mtm);
+            let _ = this.update(cx, |this, cx| this.session_opened(opened, first, cx));
+        }));
+    }
+
+    /// A session asked for by `open_session` arrived, or failed to.
+    /// `first` for the camera just picked, as opposed to a rebuild.
+    fn session_opened(
+        &mut self,
+        opened: Result<Opened, CaptureError>,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stream.is_closing() {
+            // Closed meanwhile. A session that has just opened has nothing
+            // on its capture queue, so dropping it here does not block.
+            drop(opened);
+            self.stream.phase = StreamPhase::Closing {
+                awaiting_open: false,
+            };
+            for stopped in self.stream.closed.drain(..) {
+                let _ = stopped.send(());
+            }
+            return;
+        }
+        self.stream.phase = StreamPhase::Stopped;
+        match opened {
+            Ok(Opened {
+                session, format, ..
+            }) => {
+                match format {
+                    Ok(Some(c)) => trace(&format!(
+                        "streaming {:?} {}x{}",
+                        c.encoding, c.width, c.height
+                    )),
+                    Ok(None) => trace("keeping the current format"),
+                    Err(e) => trace(&format!("format not set: {e}")),
+                }
+                if !session.is_mirrored() {
+                    trace("this camera cannot mirror; showing the lens's view");
+                }
+                self.stream.device = Some(session.device().clone());
+                self.stream.session = Some(session);
+                self.set_status(Status::Starting, cx);
+                // Start only if the window is up and the user is here.
+                self.refresh_streaming(cx);
+                if !self.stream.is_running() {
+                    self.set_status(Status::Paused(self.pause_reason()), cx);
+                }
+                if first {
+                    self.camera_opened(cx);
+                }
+            }
+            Err(CaptureError::NotConnected) => {
+                trace("camera no longer connected");
+                self.set_status(Status::NoCamera, cx);
+            }
+            Err(e) => {
+                trace(&format!("capture session failed: {e}"));
+                self.set_status(Status::Failed(e.to_string().into()), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The camera picked first is showing: tell the menu bar, and take
+    /// over its controls if it is a USB camera.
+    fn camera_opened(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = &self.stream.device else {
+            return;
+        };
+        let unique_id = device.unique_id.clone();
+        let identity = device.usb_identity();
+        cx.emit(PreviewEvent::Camera(unique_id.clone().into()));
+        self.link.identity = identity;
+        if identity.is_some() {
+            self.keeper.recall(crate::prefs::pose(&unique_id));
+            trace("open_controls");
+            self.open_controls(cx);
+        }
+        trace("camera open");
+    }
+
+    /// While streaming, check that frames keep arriving; on a stall,
+    /// restart, then rebuild, then give up and say so. Returns whether to
+    /// keep watching.
+    fn check_liveness(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.stream.is_running() {
+            return false;
+        }
+        let Some(delivered) = self.stream.session.as_ref().map(Session::frames_delivered) else {
+            return false;
+        };
+        match self.stream.watch.check(delivered) {
+            Stall::Flowing => true,
+            Stall::GiveUp => {
+                trace("no frames after restarting; giving up");
+                // Stop, so the camera light goes off; the next resume
+                // (showing the window again, say) tries afresh.
+                if let Some(session) = &self.stream.session {
+                    session.stop();
+                }
+                self.stream.phase = StreamPhase::Stopped;
+                self.stream.frame = None;
+                self.set_status(
+                    Status::Failed(
+                        "The camera sends no video. Unplug it and plug it back in, or quit the app using it."
+                            .into(),
+                    ),
+                    cx,
+                );
+                cx.notify();
+                false
+            }
+            Stall::Restart { restart } => {
+                trace(&format!(
+                    "no frames for {}s; restart {restart} of {MAX_RESTARTS}",
+                    STALL_AFTER.as_secs()
+                ));
+                if let Some(session) = &self.stream.session {
+                    session.stop();
+                    session.start_fresh();
+                    self.stream.watch.arm(session.frames_delivered());
+                }
+                true
+            }
+            Stall::Rebuild { restart } => {
+                trace(&format!(
+                    "no frames for {}s; restart {restart} of {MAX_RESTARTS}",
+                    STALL_AFTER.as_secs()
+                ));
+                self.rebuild(cx);
+                false
+            }
+        }
+    }
+
+    /// Replace a stuck session without blocking the UI: stop it, wait (off
+    /// the UI thread, with a timeout) for its queue to finish, then open a
+    /// new one.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.stream.session else {
+            self.reopen_session(cx);
+            return;
+        };
+        self.stream.phase = StreamPhase::Rebuilding {
+            streaming: self.stream.phase == StreamPhase::Running,
+        };
+        session.stop();
+        let (tx, rx) = oneshot::channel::<()>();
+        session.when_idle(move || {
+            let _ = tx.send(());
+        });
+        self.stream.rebuild = Some(cx.spawn(async move |this, cx| {
+            let timeout = cx.background_executor().timer(IDLE_WITHIN);
+            let idle = matches!(
+                select(rx, Box::pin(timeout)).await,
+                Either::Left((Ok(()), _))
+            );
+            let _ = this.update(cx, |this, cx| this.rebuilt(idle, cx));
+        }));
+    }
+
+    /// The old session stopped (`idle`), or did not in time.
+    fn rebuilt(&mut self, idle: bool, cx: &mut Context<Self>) {
+        // Closed meanwhile: the old session stays for `shut_down` to wait
+        // on.
+        if !matches!(self.stream.phase, StreamPhase::Rebuilding { .. }) {
+            return;
+        }
+        self.stream.phase = StreamPhase::Stopped;
+        if idle {
+            self.reopen_session(cx);
+        } else {
+            trace("camera did not stop; giving up");
+            self.set_status(
+                Status::Failed(
+                    "The camera stopped responding. Unplug it and plug it back in.".into(),
+                ),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    /// Drop the current session, whose queue the caller made sure is
+    /// idle, and open the same camera again, looked up afresh: if it
+    /// reconnected (during sleep, say) the old handle is dead.
+    fn reopen_session(&mut self, cx: &mut Context<Self>) {
+        if self.stream.is_closing() {
+            return;
+        }
+        let Some(unique_id) = self.target_id().map(str::to_owned) else {
+            return;
+        };
+        self.stream.session = None;
+        self.open_session(Source::Again(unique_id), cx);
+        cx.notify();
+    }
+
+    /// Watch the stream for stalls while it runs. Replacing the task
+    /// cancels the previous watch (async-task allows a running task to
+    /// drop its own handle; it finishes its current step).
+    pub(super) fn arm_watchdog(&mut self, cx: &mut Context<Self>) {
+        let delivered = self
+            .stream
+            .session
+            .as_ref()
+            .map_or(0, Session::frames_delivered);
+        self.stream.watch.arm(delivered);
+        self.stream.watchdog = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STALL_AFTER).await;
+                let keep = this.update(cx, Preview::check_liveness).unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// A frame is waiting: show it.
+    pub(super) fn take_frame(&mut self, cx: &mut Context<Self>) {
+        // Always empty the slot, even when paused: a frame left in it would
+        // stop every later frame from waking us.
+        let frame = self.stream.session.as_ref().and_then(Session::take_frame);
+        if !self.stream.is_running() {
+            return;
+        }
+        let Some(frame) = frame else {
+            return;
+        };
+        self.stream.frame = Some(frame);
+        let mirrored = self
+            .stream
+            .session
+            .as_ref()
+            .is_some_and(Session::is_mirrored);
+        if mirrored != self.stream.mirrored {
+            self.stream.mirrored = mirrored;
+            // A held move keeps going the way it looks on the new picture.
+            let stick = self.held_stick();
+            if let Some(motion) = self.keeper.motion_mut() {
+                motion.set_stick(stick);
+            }
+        }
+        if self.status != Status::Live {
+            self.set_status(Status::Live, cx);
+            trace("first frame");
+            // Without a working link the aim waits for the controls.
+            let waking = matches!(self.keeper.sleep_state(), super::Sleep::Waking { .. });
+            let fx = self.keeper.first_frame(std::time::Instant::now());
+            if waking && !matches!(self.keeper.sleep_state(), super::Sleep::Waking { .. }) {
+                trace("aiming again now the camera is awake");
+            }
+            let _ = self.run_effects(fx, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RESTARTS, Stall, Watch};
+
+    #[test]
+    fn flowing_frames_keep_the_stream_and_forget_restarts() {
+        let mut watch = Watch::default();
+        watch.arm(10);
+        assert_eq!(watch.check(11), Stall::Flowing);
+        assert_eq!(watch.check(11), Stall::Restart { restart: 1 });
+        assert_eq!(watch.check(12), Stall::Flowing);
+        assert_eq!(watch.check(12), Stall::Restart { restart: 1 });
+    }
+
+    #[test]
+    fn a_stall_restarts_then_rebuilds_then_gives_up_and_starts_over() {
+        let mut watch = Watch::default();
+        watch.arm(5);
+        assert_eq!(watch.check(5), Stall::Restart { restart: 1 });
+        // A rebuilt session counts its frames from zero; the restarts
+        // carry on.
+        watch.arm(0);
+        assert_eq!(watch.check(0), Stall::Rebuild { restart: 2 });
+        watch.arm(0);
+        assert_eq!(
+            watch.check(0),
+            Stall::Rebuild {
+                restart: MAX_RESTARTS
+            }
+        );
+        watch.arm(0);
+        assert_eq!(watch.check(0), Stall::GiveUp);
+        assert_eq!(watch.check(0), Stall::Restart { restart: 1 });
+    }
+
+    #[test]
+    fn a_pause_starts_the_restarts_afresh() {
+        let mut watch = Watch::default();
+        assert_eq!(watch.check(0), Stall::Restart { restart: 1 });
+        watch.forget_restarts();
+        assert_eq!(watch.check(0), Stall::Restart { restart: 1 });
+    }
+}

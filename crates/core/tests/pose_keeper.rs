@@ -883,3 +883,56 @@ fn a_shut_down_keeper_stays_shut_whatever_the_link_does() {
     assert_eq!(move_to(&mut k, 30.0, 0.0, t0), Effects::default());
     assert_eq!(k.sync_due(t0 + SETTLE * 4, true, false), Effects::default());
 }
+
+// --- Writes that fail --------------------------------------------------------
+
+#[test]
+fn a_failed_aim_is_read_back_at_once_so_the_rig_follows_the_camera() {
+    let t0 = Instant::now();
+    let mut k = streaming(t0);
+    let t1 = t0 + Duration::from_secs(10);
+    let _ = move_to(&mut k, 40.0, 10.0, t1);
+    assert_eq!(pan_tilt(&k), (40.0, 10.0));
+    // No settling wait: the camera did not move.
+    let fx = k.write_failed(Control::PanTiltAbsolute);
+    assert_eq!(fx.reads, vec![Control::PanTiltAbsolute]);
+    assert_eq!(fx.writes, vec![]);
+    let fx = k.read(Control::PanTiltAbsolute, &pan_tilt_read(-12.0, 4.0), false);
+    assert_eq!(fx.adopted, Some(Control::PanTiltAbsolute));
+    assert_eq!(pan_tilt(&k), (-12.0, 4.0));
+}
+
+#[test]
+fn a_failed_zoom_is_read_back_and_the_same_unit_goes_out_again() {
+    let t0 = Instant::now();
+    let mut k = streaming(t0);
+    let to_60 = Targets {
+        pan_tilt: None,
+        zoom: Some(60.0),
+    };
+    assert_eq!(k.send(to_60, t0).writes, vec![zoom(60)]);
+    let fx = k.write_failed(Control::ZoomAbsolute);
+    assert_eq!(fx.reads, vec![Control::ZoomAbsolute]);
+    // Without the failure, 60 would count as sent already.
+    assert_eq!(k.send(to_60, t0).writes, vec![zoom(60)]);
+}
+
+#[test]
+fn a_failed_write_reads_back_only_what_the_camera_can_do_on_a_working_link() {
+    let t0 = Instant::now();
+    let mut k = PoseKeeper::new(Sleep::Awake, t0);
+    let _ = k.controls_ready(zoom_only(), true, t0);
+    assert_eq!(k.write_failed(Control::PanTiltAbsolute), Effects::default());
+    assert_eq!(
+        k.write_failed(Control::ZoomAbsolute).reads,
+        vec![Control::ZoomAbsolute]
+    );
+    // Other controls are not the keeper's.
+    assert_eq!(k.write_failed(Control::Brightness), Effects::default());
+    // Nothing is read without a link, or once shut down.
+    k.link_lost();
+    assert_eq!(k.write_failed(Control::ZoomAbsolute), Effects::default());
+    let mut k = streaming(t0);
+    let _ = k.shut_down();
+    assert_eq!(k.write_failed(Control::PanTiltAbsolute), Effects::default());
+}

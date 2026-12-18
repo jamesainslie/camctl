@@ -445,6 +445,28 @@ impl PoseKeeper {
         fx
     }
 
+    /// A write of `control` failed without costing the link. The rig has
+    /// already moved to where the write was meant to send the camera, so
+    /// read the camera back at once (no need to wait for [`SETTLE`]: it
+    /// did not move) and let [`PoseKeeper::read`] put the rig where the
+    /// camera really points. A failed zoom also counts as unsent, so the
+    /// same unit goes out again. Only pan and tilt, and zoom, for what the
+    /// camera can do, and only on a working link.
+    pub fn write_failed(&mut self, control: Control) -> Effects {
+        let mut fx = Effects::default();
+        if self.connection != Connection::Up {
+            return fx;
+        }
+        match control {
+            Control::PanTiltAbsolute if self.can_aim => {}
+            Control::ZoomAbsolute if self.can_zoom => self.last_zoom_sent = None,
+            _ => return fx,
+        }
+        self.read_epoch = Some(self.writes);
+        fx.reads.push(control);
+        fx
+    }
+
     /// A read came back with `value`. It is adopted into the rig unless
     /// something was written after it was asked for, the user is moving
     /// the camera (`ticking`, or a stick held), or the pose after waking
