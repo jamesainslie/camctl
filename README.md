@@ -422,7 +422,7 @@ camctl completions fish > ~/.config/fish/completions/camctl.fish
 
 | Crate | Responsibility |
 |-------|----------------|
-| `crates/uvc` (`camctl-uvc`) | UVC descriptor parsing, the control catalogue, wire encoding of values, and `Camera`, which drives controls through a `Transport` trait. No I/O |
+| `crates/uvc` (`camctl-uvc`) | UVC descriptor parsing, the control catalogue, wire encoding of values, `UsbIdentity` (a camera's USB location and IDs), and `Camera`, which drives controls through a `Transport` trait. No I/O |
 | `crates/usb` (`camctl-usb`) | `Transport` over nusb (IOKit): finds devices with a UVC video control interface and sends class requests on the default control pipe, 500 ms timeout |
 | `crates/capture` (`camctl-capture`) | AVFoundation devices, camera permission, the stream format policy, and a capture session that keeps only the newest frame |
 | `crates/core` (`camctl-core`) | UI-independent logic: the motion model, including the sleep aim, the remembered pose's text form, the per-camera quirks table, `ControlQueue` and the control-link health check |

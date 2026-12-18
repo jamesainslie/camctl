@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-camctl-core.workspace = true
+camctl-uvc.workspace = true
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-foundation = "0.3"
 objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media", "objc2-core-video", "dispatch2", "block2"] }

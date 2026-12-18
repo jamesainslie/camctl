@@ -19,8 +19,9 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use camctl_core::identity::UsbIdentity;
-use camctl_uvc::{Camera, Request, Topology, Transport, TransportError, parse_configuration};
+use camctl_uvc::{
+    Camera, Request, Topology, Transport, TransportError, UsbIdentity, parse_configuration,
+};
 use nusb::MaybeFuture;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
 
