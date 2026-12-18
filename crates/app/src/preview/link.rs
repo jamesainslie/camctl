@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use camctl_core::health::{ControlHealth, Verdict, reconnect_delay};
 use camctl_core::identity::UsbIdentity;
 use camctl_core::motion::Speeds;
-use camctl_core::pose_keeper::{Link, Sleep};
+use camctl_core::pose_keeper::Link;
 use camctl_core::probe::{ProbeError, Probed, Retry, probe};
 use camctl_core::{ControlQueue, QueueEvent, ReadOutcome, WriteOutcome, quirks};
 use camctl_usb::{UsbError, UsbTransport};
@@ -398,7 +398,7 @@ impl Preview {
             return;
         };
         let quirks = quirks::quirks(identity.vendor_id, identity.product_id);
-        let was_awake = self.keeper.sleep_state() == Sleep::Awake;
+        let was = self.keeper.sleep_state();
         let fx = self.keeper.controls_ready(
             Link {
                 rig: probed.rig(quirks.pan),
@@ -411,7 +411,7 @@ impl Preview {
             self.status == Status::Live,
             Instant::now(),
         );
-        if was_awake && let Some(pose) = self.keeper.remembered() {
+        if let Some(pose) = super::restoring(was, self.keeper.remembered()) {
             trace(&format!(
                 "restoring pan {} tilt {} zoom {}",
                 degrees(pose.pan),

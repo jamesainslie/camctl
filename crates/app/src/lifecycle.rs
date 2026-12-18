@@ -37,14 +37,16 @@ impl Phase {
         *self = Self::Quitting;
     }
 
-    /// A camera switch is under way.
-    pub fn is_switching(self) -> bool {
-        self == Self::Switching
-    }
-
     /// Quit is under way.
     pub fn is_quitting(self) -> bool {
         self == Self::Quitting
+    }
+
+    /// A switch or a quit is under way, so the preview is closing: nothing
+    /// may act on it (reconnect it, put it to sleep, wake its controls).
+    /// A quit that began mid-switch keeps this true.
+    pub fn is_busy(self) -> bool {
+        self != Self::Running
     }
 }
 
@@ -56,7 +58,7 @@ mod tests {
     fn a_switch_runs_and_ends() {
         let mut phase = Phase::default();
         assert!(phase.begin_switch());
-        assert!(phase.is_switching());
+        assert_eq!(phase, Phase::Switching);
         phase.end_switch();
         assert_eq!(phase, Phase::Running);
     }
@@ -68,7 +70,27 @@ mod tests {
         phase.quit();
         phase.end_switch();
         assert!(phase.is_quitting());
-        assert!(!phase.is_switching());
+        assert_ne!(phase, Phase::Switching);
+    }
+
+    #[test]
+    fn only_running_leaves_the_preview_free_to_act_on() {
+        assert!(!Phase::Running.is_busy());
+        assert!(Phase::Switching.is_busy());
+        assert!(Phase::Quitting.is_busy());
+    }
+
+    #[test]
+    fn a_quit_during_a_switch_still_blocks_preview_actions() {
+        // Reconnect, Sleep and the Mac waking act on the preview, which
+        // mid-switch is the closing one, and once quitting is closing too.
+        let mut phase = Phase::default();
+        assert!(phase.begin_switch());
+        assert!(phase.is_busy());
+        phase.quit();
+        assert!(phase.is_busy(), "quitting mid-switch keeps the gate shut");
+        phase.end_switch();
+        assert!(phase.is_busy(), "and so does the switch ending after it");
     }
 
     #[test]
