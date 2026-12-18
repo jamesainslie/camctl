@@ -1,134 +1,21 @@
 //! Parse control values from the command line and format them for display.
+//!
+//! A thin wrapper over [`Value::parse`] and [`Value::display`], which own
+//! the text forms; see [`camctl_uvc::accepted_forms`] for what each control
+//! accepts.
 
-use anyhow::{Context, Result, bail};
-use camctl_uvc::{Control, Shape, Value};
+use anyhow::Result;
+use camctl_uvc::{Control, Value};
 
 /// Parse `text` as a value for `control`.
-///
-/// Integers for scalar controls; `on`/`off` for switches; `off`, `50`, `60`
-/// or `auto` for anti-flicker; `PAN,TILT` in degrees for pan-tilt; comma
-/// lists for the relative and component controls.
 pub fn parse(control: Control, text: &str) -> Result<Value> {
-    let shape = control.spec().shape;
-    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
-    let int =
-        |s: &str| -> Result<i64> { s.parse().with_context(|| format!("not an integer: {s}")) };
-    let small =
-        |s: &str| -> Result<i8> { s.parse().with_context(|| format!("not -128..127: {s}")) };
-    let byte = |s: &str| -> Result<u8> { s.parse().with_context(|| format!("not 0..255: {s}")) };
-    let want = |n: usize| -> Result<()> {
-        if parts.len() == n {
-            Ok(())
-        } else {
-            bail!("{} takes {n} comma-separated values", control.key())
-        }
-    };
-    Ok(match shape {
-        Shape::Bool => Value::Int(match text {
-            "on" | "true" | "1" => 1,
-            "off" | "false" | "0" => 0,
-            _ => bail!("{} is on or off", control.key()),
-        }),
-        Shape::Enum if control == Control::PowerLineFrequency => Value::Int(match text {
-            "off" | "0" => 0,
-            "50" => 1,
-            "60" => 2,
-            "auto" => 3,
-            _ => bail!("anti-flicker is off, 50, 60 or auto"),
-        }),
-        Shape::Bitmap if control == Control::AeMode => Value::Int(match text {
-            "manual" => 1,
-            "auto" => 2,
-            "shutter" => 4,
-            "aperture" => 8,
-            other => int(other)?,
-        }),
-        Shape::Scalar { .. } | Shape::Enum | Shape::Bitmap => {
-            want(1)?;
-            Value::Int(int(parts[0])?)
-        }
-        Shape::PanTilt => {
-            want(2)?;
-            let deg =
-                |s: &str| -> Result<f64> { s.parse().with_context(|| format!("not degrees: {s}")) };
-            Value::pan_tilt_from_degrees(deg(parts[0])?, deg(parts[1])?)?
-        }
-        Shape::PanTiltRelative => {
-            want(4)?;
-            Value::PanTiltSpeed {
-                pan: small(parts[0])?,
-                pan_speed: byte(parts[1])?,
-                tilt: small(parts[2])?,
-                tilt_speed: byte(parts[3])?,
-            }
-        }
-        Shape::ZoomRelative => {
-            want(2)?;
-            Value::ZoomSpeed {
-                direction: small(parts[0])?,
-                digital: false,
-                speed: byte(parts[1])?,
-            }
-        }
-        Shape::DirectionSpeed => {
-            want(2)?;
-            Value::DirectionSpeed {
-                direction: small(parts[0])?,
-                speed: byte(parts[1])?,
-            }
-        }
-        Shape::WhiteBalanceComponent => {
-            want(2)?;
-            let n = |s: &str| -> Result<u16> {
-                s.parse().with_context(|| format!("not 0..65535: {s}"))
-            };
-            Value::WhiteBalance {
-                blue: n(parts[0])?,
-                red: n(parts[1])?,
-            }
-        }
-    })
+    Ok(Value::parse(control, text)?)
 }
 
-/// Human-readable form of `value` for `control`.
+/// The canonical text form of `value` for `control`, which [`parse`] reads
+/// back.
 pub fn format(control: Control, value: &Value) -> String {
-    match (control.spec().shape, value) {
-        (Shape::Bool, Value::Int(v)) => if *v == 0 { "off" } else { "on" }.to_owned(),
-        (Shape::Enum, Value::Int(v)) if control == Control::PowerLineFrequency => match v {
-            0 => "off".to_owned(),
-            1 => "50 Hz".to_owned(),
-            2 => "60 Hz".to_owned(),
-            3 => "auto".to_owned(),
-            other => format!("{other}"),
-        },
-        (Shape::Bitmap, Value::Int(v)) if control == Control::AeMode => ae_modes(*v),
-        (_, Value::PanTilt { .. }) => {
-            let (pan, tilt) = value.pan_tilt_degrees().unwrap_or_default();
-            format!("pan {pan:.1}°, tilt {tilt:.1}°")
-        }
-        (_, Value::Int(v)) => v.to_string(),
-        (_, other) => format!("{other:?}"),
-    }
-}
-
-/// Auto-exposure mode bits (UVC 1.1 `CT_AE_MODE_CONTROL`).
-fn ae_modes(bits: i64) -> String {
-    let names = [
-        (1, "manual"),
-        (2, "auto"),
-        (4, "shutter priority"),
-        (8, "aperture priority"),
-    ];
-    let set: Vec<&str> = names
-        .iter()
-        .filter(|(bit, _)| bits & bit != 0)
-        .map(|(_, name)| *name)
-        .collect();
-    if set.is_empty() {
-        format!("{bits:#b}")
-    } else {
-        set.join(", ")
-    }
+    value.display(control).to_string()
 }
 
 #[cfg(test)]
@@ -146,6 +33,7 @@ mod tests {
     fn switches_and_anti_flicker() {
         assert_eq!(parse(Control::FocusAuto, "on").unwrap(), Value::Int(1));
         assert_eq!(parse(Control::FocusAuto, "off").unwrap(), Value::Int(0));
+        assert_eq!(parse(Control::FocusAuto, "ON").unwrap(), Value::Int(1));
         assert!(parse(Control::FocusAuto, "maybe").is_err());
         assert_eq!(
             parse(Control::PowerLineFrequency, "60").unwrap(),
@@ -196,7 +84,7 @@ mod tests {
         assert_eq!(parse(Control::AeMode, "aperture").unwrap(), Value::Int(8));
         assert_eq!(
             format(Control::AeMode, &Value::Int(0b1011)),
-            "manual, auto, aperture priority"
+            "manual+auto+aperture"
         );
     }
 
@@ -210,10 +98,17 @@ mod tests {
                     tilt: -302_400
                 }
             ),
-            "pan 9.0°, tilt -84.0°"
+            "9,-84"
         );
         assert_eq!(format(Control::FocusAuto, &Value::Int(1)), "on");
-        assert_eq!(format(Control::PowerLineFrequency, &Value::Int(2)), "60 Hz");
+        assert_eq!(format(Control::PowerLineFrequency, &Value::Int(2)), "60Hz");
         assert_eq!(format(Control::ZoomAbsolute, &Value::Int(40)), "40");
+        assert_eq!(
+            format(
+                Control::WhiteBalanceComponent,
+                &Value::WhiteBalance { blue: 1, red: 2 }
+            ),
+            "1,2"
+        );
     }
 }
