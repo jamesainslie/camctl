@@ -77,14 +77,15 @@ proptest! {
     }
 
     #[test]
-    fn clamp_on_an_inverted_constant_range_never_panics(
+    #[expect(clippy::float_cmp, reason = "an inverted range must return its max, exactly")]
+    fn an_inverted_constant_range_clamps_to_its_max(
         min in finite(),
         max in finite(),
         v in any_f64(),
     ) {
         // `Limits::new` trusts its caller, so the range may be inverted;
-        // clamping must still return one of its ends or `v`, not panic.
-        let c = Limits::new(min, max).clamp(v);
-        prop_assert!(c.is_finite());
+        // as its rustdoc says, every value, NaN included, then becomes `max`.
+        prop_assume!(min > max);
+        prop_assert_eq!(Limits::new(min, max).clamp(v), max);
     }
 }
