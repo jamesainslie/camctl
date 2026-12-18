@@ -674,6 +674,13 @@ pub fn run_app<'a>(
     outcomes
 }
 
+/// `path` through any symlinks, or as it is if it cannot be resolved: a
+/// checkout under a linked directory runs from where the link points, so
+/// paths are resolved before one is compared with another.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Tell the tester what the app checks need, whether camctl.app runs,
 /// and whether it is a build of this checkout: one whose executable lies
 /// under a path in `ours` (the workspace, and the bundle `cargo xtask
@@ -822,7 +829,7 @@ pub fn run(only: Option<Tier>, report_path: Option<PathBuf>) -> Result<()> {
     } else {
         let mut evidence = System::new(camctl, selector)?;
         let root = crate::root();
-        let ours = [root.clone(), root.join(crate::dist::bundle())];
+        let ours = [real(&root), real(&root.join(crate::dist::bundle()))];
         if intro(&mut console, &mut evidence, &ours) {
             AppTier::Ran(run_app(
                 hardware_steps::GROUPS,
@@ -1128,7 +1135,7 @@ impl Evidence for System {
             .output()
             .context("could not run ps")?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Ok((out.status.success() && !path.is_empty()).then(|| PathBuf::from(path)))
+        Ok((out.status.success() && !path.is_empty()).then(|| real(Path::new(&path))))
     }
 
     fn wakeups(&mut self, pid: u32) -> Result<Vec<u64>> {
