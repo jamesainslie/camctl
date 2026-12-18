@@ -1,7 +1,7 @@
 //! Putting the camera back as a test found it: which controls to write,
 //! and in what order, from `camctl --json controls` before and after.
 
-use super::json::ControlRow;
+use super::json::{ControlRow, parse_pan_tilt};
 
 /// The automatic controls, and the exposure mode, which decide whether
 /// the camera takes the manual controls they hold. They go back first.
@@ -81,6 +81,64 @@ pub fn plan(
         .collect();
     writes.sort_by_key(|(key, _)| stage(key));
     writes
+}
+
+/// What a restore takes `now` to be when the controls cannot be read
+/// after the automatic stage: the automatic controls as `before` has them
+/// (they were just written) and nothing else, so every other control is
+/// written unless one of those modes holds it.
+pub fn assumed_after_automatic(before: &[(String, String)]) -> Vec<(String, String)> {
+    before
+        .iter()
+        .filter(|(key, _)| stage(key).0 == Stage::Automatic)
+        .cloned()
+        .collect()
+}
+
+/// How the pose (zoom and pan-tilt) in `now` misses the one in `before`
+/// by more than `tolerance` on any axis: one line for each, empty when
+/// it is back. A pose control `before` has that `now` lacks, or that does
+/// not parse, counts as missed.
+pub fn pose_off(
+    before: &[(String, String)],
+    now: &[(String, String)],
+    tolerance: f64,
+) -> Vec<String> {
+    let value = |list: &[(String, String)], key: &str| {
+        list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    };
+    let mut off = Vec::new();
+    for key in POSE {
+        let Some(was) = value(before, key) else {
+            continue;
+        };
+        let axes = |text: &str| -> Result<Vec<(&'static str, f64)>, String> {
+            if key == "pan-tilt" {
+                let (pan, tilt) = parse_pan_tilt(text)?;
+                Ok(vec![("pan", pan), ("tilt", tilt)])
+            } else {
+                let v = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{key} {text:?} is not a number"))?;
+                Ok(vec![(key, v)])
+            }
+        };
+        let now = value(now, key)
+            .ok_or_else(|| "it is missing".to_owned())
+            .and_then(|text| axes(&text));
+        match (axes(&was), now) {
+            (Ok(was), Ok(now)) => {
+                for ((name, was), (_, now)) in was.into_iter().zip(now) {
+                    if (was - now).abs() > tolerance {
+                        off.push(format!("{name} is {now}, not {was}"));
+                    }
+                }
+            }
+            (_, Err(e)) | (Err(e), _) => off.push(format!("{key} could not be read: {e}")),
+        }
+    }
+    off
 }
 
 /// Whether `key` is held by an automatic mode that is on in `now`: focus
@@ -224,5 +282,63 @@ mod tests {
             .map(|(k, _)| k)
             .collect();
         assert_eq!(got, ["focus-auto", "hue-auto", "exposure-mode"]);
+    }
+
+    #[test]
+    fn unreadable_controls_after_the_automatic_stage_are_all_written() {
+        let before = pairs(&[
+            ("focus-auto", "on"),
+            ("exposure-mode", "manual"),
+            ("focus", "30"),
+            ("exposure", "100"),
+            ("zoom", "40"),
+        ]);
+        let now = assumed_after_automatic(&before);
+        assert_eq!(
+            now,
+            pairs(&[("focus-auto", "on"), ("exposure-mode", "manual")])
+        );
+        // Focus is held by auto focus, put back on; exposure is not.
+        assert_eq!(
+            plan(&before, &now, Stage::Manual),
+            pairs(&[("exposure", "100")])
+        );
+        assert_eq!(plan(&before, &now, Stage::Pose), pairs(&[("zoom", "40")]));
+    }
+
+    #[test]
+    fn a_pose_back_within_tolerance_is_not_off() {
+        let before = pairs(&[("zoom", "40"), ("pan-tilt", "9,-10"), ("gain", "5")]);
+        let back = pairs(&[("zoom", "41"), ("pan-tilt", "8,-10"), ("gain", "9")]);
+        assert!(pose_off(&before, &back, 1.5).is_empty());
+        assert!(pose_off(&before, &before, 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_pose_left_elsewhere_is_off_axis_by_axis() {
+        let before = pairs(&[("zoom", "40"), ("pan-tilt", "9,-10")]);
+        let now = pairs(&[("zoom", "100"), ("pan-tilt", "9,20")]);
+        assert_eq!(
+            pose_off(&before, &now, 1.5),
+            [
+                "zoom is 100, not 40".to_owned(),
+                "tilt is 20, not -10".to_owned()
+            ]
+        );
+        // Unreadable or missing counts as off; a camera without zoom has
+        // nothing to miss.
+        let now = pairs(&[("pan-tilt", "garbage")]);
+        let off = pose_off(&before, &now, 1.5);
+        assert_eq!(off.len(), 2, "{off:?}");
+        assert!(off[0].contains("zoom could not be read"), "{off:?}");
+        assert!(off[1].contains("pan-tilt"), "{off:?}");
+        assert!(
+            pose_off(
+                &pairs(&[("pan-tilt", "0,0")]),
+                &pairs(&[("pan-tilt", "0,0")]),
+                0.0
+            )
+            .is_empty()
+        );
     }
 }
