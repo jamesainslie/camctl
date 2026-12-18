@@ -10,5 +10,10 @@ publish = false
 [dependencies]
 camctl-uvc.workspace = true
 
+[dev-dependencies]
+# Without the default fork and timeout features: the properties are pure and
+# need no subprocesses.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true

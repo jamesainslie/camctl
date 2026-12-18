@@ -837,6 +837,7 @@ name = "camctl-core"
 version = "0.1.3"
 dependencies = [
  "camctl-uvc",
+ "proptest",
 ]
 
 [[package]]
