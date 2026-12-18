@@ -234,3 +234,44 @@ fn transport_errors_name_the_control_and_request() {
     ));
     assert_eq!(err.to_string(), "Zoom: GET_CUR failed");
 }
+
+#[test]
+fn a_camera_can_borrow_its_transport_so_the_test_keeps_the_fake() {
+    let fake = FakeTransport::default().answer(GetCur, ZOOM, CT, &[37, 0]);
+    {
+        let cam = Camera::new(
+            parse_configuration(TINY2_LITE).expect("the fixture parses"),
+            &fake,
+        );
+        assert_eq!(cam.get(Control::ZoomAbsolute).unwrap(), Value::Int(37));
+        cam.set(Control::ZoomAbsolute, Value::Int(40)).unwrap();
+    }
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0.code, GetCur);
+    assert_eq!(sent[1].0.code, SetCur);
+    assert_eq!(sent[1].1.as_deref(), Some([40, 0].as_slice()));
+}
+
+#[test]
+fn a_boxed_transport_drives_a_camera() {
+    let boxed: Box<dyn Transport> =
+        Box::new(FakeTransport::default().answer(GetCur, ZOOM, CT, &[12, 0]));
+    let cam = Camera::new(
+        parse_configuration(TINY2_LITE).expect("the fixture parses"),
+        boxed,
+    );
+    assert_eq!(cam.get(Control::ZoomAbsolute).unwrap(), Value::Int(12));
+    cam.set(Control::ZoomAbsolute, Value::Int(13)).unwrap();
+}
+
+#[test]
+fn a_boxed_sized_transport_drives_a_camera() {
+    let boxed = Box::new(FakeTransport::default());
+    let cam = Camera::new(
+        parse_configuration(TINY2_LITE).expect("the fixture parses"),
+        boxed,
+    );
+    cam.set(Control::ZoomAbsolute, Value::Int(13)).unwrap();
+    assert_eq!(cam.transport().sent().len(), 1);
+}
