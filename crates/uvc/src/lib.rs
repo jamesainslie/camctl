@@ -12,10 +12,6 @@ mod descriptor;
 mod modes;
 mod text;
 mod transport;
-#[expect(
-    missing_docs,
-    reason = "value.rs is documented by a parallel change; remove this once it lands"
-)]
 mod value;
 
 pub use camera::{Camera, CameraError, ControlInfo, ControlRange};
