@@ -402,8 +402,9 @@ pub fn install_hooks() -> Result<()> {
     }
     run("git", &["config", "--local", "core.hooksPath", ".githooks"])?;
     println!(
-        "git now runs .githooks/pre-commit (a format check) before each commit \
-         and .githooks/pre-push (cargo xtask ci) before each push. Each then \
+        "git now runs .githooks/pre-commit (a format check) and .githooks/commit-msg \
+         (a Conventional Commits subject) for each commit, and \
+         .githooks/pre-push (cargo xtask pre-push) before each push. Each then \
          runs the global hook of the same name, if there is one. Undo with \
          `git config --local --unset core.hooksPath`."
     );
