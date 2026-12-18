@@ -68,46 +68,6 @@ impl Shape {
     }
 }
 
-/// A standard UVC control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Control {
-    // Camera terminal.
-    ScanningMode,
-    AeMode,
-    AePriority,
-    ExposureTimeAbsolute,
-    ExposureTimeRelative,
-    FocusAbsolute,
-    FocusRelative,
-    FocusAuto,
-    IrisAbsolute,
-    IrisRelative,
-    ZoomAbsolute,
-    ZoomRelative,
-    PanTiltAbsolute,
-    PanTiltRelative,
-    RollAbsolute,
-    RollRelative,
-    Privacy,
-    // Processing unit.
-    BacklightCompensation,
-    Brightness,
-    Contrast,
-    Gain,
-    PowerLineFrequency,
-    Hue,
-    Saturation,
-    Sharpness,
-    Gamma,
-    WhiteBalanceTemperature,
-    WhiteBalanceTemperatureAuto,
-    WhiteBalanceComponent,
-    WhiteBalanceComponentAuto,
-    DigitalMultiplier,
-    DigitalMultiplierLimit,
-    HueAuto,
-}
-
 /// Static facts about a control from the UVC 1.1 specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlSpec {
@@ -157,90 +117,171 @@ const I8: Shape = Shape::Scalar {
     signed: true,
 };
 
-impl Control {
-    /// Every control, camera terminal first.
-    pub const ALL: [Control; 33] = [
-        Control::ScanningMode,
-        Control::AeMode,
-        Control::AePriority,
-        Control::ExposureTimeAbsolute,
-        Control::ExposureTimeRelative,
-        Control::FocusAbsolute,
-        Control::FocusRelative,
-        Control::FocusAuto,
-        Control::IrisAbsolute,
-        Control::IrisRelative,
-        Control::ZoomAbsolute,
-        Control::ZoomRelative,
-        Control::PanTiltAbsolute,
-        Control::PanTiltRelative,
-        Control::RollAbsolute,
-        Control::RollRelative,
-        Control::Privacy,
-        Control::BacklightCompensation,
-        Control::Brightness,
-        Control::Contrast,
-        Control::Gain,
-        Control::PowerLineFrequency,
-        Control::Hue,
-        Control::Saturation,
-        Control::Sharpness,
-        Control::Gamma,
-        Control::WhiteBalanceTemperature,
-        Control::WhiteBalanceTemperatureAuto,
-        Control::WhiteBalanceComponent,
-        Control::WhiteBalanceComponentAuto,
-        Control::DigitalMultiplier,
-        Control::DigitalMultiplierLimit,
-        Control::HueAuto,
-    ];
-
-    /// Selector, capability bit, wire shape and display name.
-    #[must_use]
-    pub const fn spec(self) -> ControlSpec {
-        match self {
-            Control::ScanningMode => ct(0x01, 0, Shape::Enum, "Scanning mode"),
-            Control::AeMode => ct(0x02, 1, Shape::Bitmap, "Auto exposure mode"),
-            Control::AePriority => ct(0x03, 2, Shape::Enum, "Auto exposure priority"),
-            Control::ExposureTimeAbsolute => ct(0x04, 3, U32, "Exposure time"),
-            Control::ExposureTimeRelative => ct(0x05, 4, I8, "Exposure time step"),
-            Control::FocusAbsolute => ct(0x06, 5, U16, "Focus"),
-            Control::FocusRelative => ct(0x07, 6, Shape::DirectionSpeed, "Focus move"),
-            Control::FocusAuto => ct(0x08, 17, Shape::Bool, "Auto focus"),
-            Control::IrisAbsolute => ct(0x09, 7, U16, "Iris"),
-            Control::IrisRelative => ct(0x0a, 8, I8, "Iris step"),
-            Control::ZoomAbsolute => ct(0x0b, 9, U16, "Zoom"),
-            Control::ZoomRelative => ct(0x0c, 10, Shape::ZoomRelative, "Zoom move"),
-            Control::PanTiltAbsolute => ct(0x0d, 11, Shape::PanTilt, "Pan and tilt"),
-            Control::PanTiltRelative => ct(0x0e, 12, Shape::PanTiltRelative, "Pan and tilt move"),
-            Control::RollAbsolute => ct(0x0f, 13, I16, "Roll"),
-            Control::RollRelative => ct(0x10, 14, Shape::DirectionSpeed, "Roll move"),
-            Control::Privacy => ct(0x11, 18, Shape::Bool, "Privacy shutter"),
-            Control::BacklightCompensation => pu(0x01, 8, U16, "Backlight compensation"),
-            Control::Brightness => pu(0x02, 0, I16, "Brightness"),
-            Control::Contrast => pu(0x03, 1, U16, "Contrast"),
-            Control::Gain => pu(0x04, 9, U16, "Gain"),
-            Control::PowerLineFrequency => pu(0x05, 10, Shape::Enum, "Anti-flicker"),
-            Control::Hue => pu(0x06, 2, I16, "Hue"),
-            Control::Saturation => pu(0x07, 3, U16, "Saturation"),
-            Control::Sharpness => pu(0x08, 4, U16, "Sharpness"),
-            Control::Gamma => pu(0x09, 5, U16, "Gamma"),
-            Control::WhiteBalanceTemperature => pu(0x0a, 6, U16, "White balance"),
-            Control::WhiteBalanceTemperatureAuto => pu(0x0b, 12, Shape::Bool, "Auto white balance"),
-            Control::WhiteBalanceComponent => pu(
-                0x0c,
-                7,
-                Shape::WhiteBalanceComponent,
-                "White balance (blue, red)",
-            ),
-            Control::WhiteBalanceComponentAuto => {
-                pu(0x0d, 13, Shape::Bool, "Auto white balance (component)")
-            }
-            Control::DigitalMultiplier => pu(0x0e, 14, U16, "Digital zoom"),
-            Control::DigitalMultiplierLimit => pu(0x0f, 15, U16, "Digital zoom limit"),
-            Control::HueAuto => pu(0x10, 11, Shape::Bool, "Auto hue"),
+/// Defines [`Control`] and its catalogue from one row per control.
+///
+/// Each row is the variant's rustdoc, then
+/// `Variant = unit(selector, bit, shape), key "kebab-key", name "Display name";`
+/// where `unit` is `ct` (camera terminal) or `pu` (processing unit),
+/// `selector` is the UVC control selector, `bit` its `bmControls` bit, and
+/// `shape` its wire layout. Rows are listed in selector order, camera
+/// terminal first, and that order is the order of [`Control::ALL`] and of
+/// the derived `Ord`. The macro generates the enum, `ALL` (its length
+/// counted from the rows), [`Control::spec`], [`Control::key`] and
+/// [`Control::from_key`].
+macro_rules! controls {
+    (
+        $(
+            $(#[$doc:meta])*
+            $variant:ident = $unit:ident($selector:literal, $bit:literal, $shape:expr),
+                key $key:literal, name $name:literal;
+        )*
+    ) => {
+        /// A standard UVC 1.1 camera terminal or processing unit control.
+        ///
+        /// Variants are ordered as in [`Control::ALL`]: camera terminal
+        /// controls first, each unit's controls by selector.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Control {
+            $(
+                $(#[$doc])*
+                $variant,
+            )*
         }
-    }
+
+        impl Control {
+            /// Every control, camera terminal first, in declaration order.
+            pub const ALL: [Control; [$(Control::$variant),*].len()] = [$(Control::$variant),*];
+
+            /// Selector, capability bit, wire shape and display name.
+            #[must_use]
+            pub const fn spec(self) -> ControlSpec {
+                match self {
+                    $(Control::$variant => $unit($selector, $bit, $shape, $name),)*
+                }
+            }
+
+            /// Stable kebab-case name, used by the CLI and in saved profiles.
+            #[must_use]
+            pub const fn key(self) -> &'static str {
+                match self {
+                    $(Control::$variant => $key,)*
+                }
+            }
+
+            /// The control named `key` (see [`Control::key`]), or `None`
+            /// for an unknown name.
+            #[must_use]
+            pub fn from_key(key: &str) -> Option<Control> {
+                match key {
+                    $($key => Some(Control::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+controls! {
+    // Camera terminal (UVC 1.1 section 4.2.2.1, selectors from table A-12).
+
+    /// `CT_SCANNING_MODE_CONTROL`: 0 for interlaced, 1 for progressive
+    /// scanning.
+    ScanningMode = ct(0x01, 0, Shape::Enum), key "scanning-mode", name "Scanning mode";
+    /// `CT_AE_MODE_CONTROL`: the auto-exposure mode, one bit set. D0 manual
+    /// (manual exposure time and iris), D1 auto, D2 shutter priority (manual
+    /// exposure time, auto iris), D3 aperture priority (auto exposure time,
+    /// manual iris). `GET_RES` reports the supported modes as a bitmap.
+    AeMode = ct(0x02, 1, Shape::Bitmap), key "exposure-mode", name "Auto exposure mode";
+    /// `CT_AE_PRIORITY_CONTROL`: 0 holds the frame rate constant, 1 lets
+    /// auto exposure lower it to get a longer exposure in low light.
+    AePriority = ct(0x03, 2, Shape::Enum), key "exposure-priority", name "Auto exposure priority";
+    /// `CT_EXPOSURE_TIME_ABSOLUTE_CONTROL`: exposure time in units of
+    /// 100 microseconds (0.0001 s). Only writable while the auto-exposure mode is manual or
+    /// shutter priority.
+    ExposureTimeAbsolute = ct(0x04, 3, U32), key "exposure", name "Exposure time";
+    /// `CT_EXPOSURE_TIME_RELATIVE_CONTROL`: one step longer (1), shorter
+    /// (-1), or back to the default (0).
+    ExposureTimeRelative = ct(0x05, 4, I8), key "exposure-step", name "Exposure time step";
+    /// `CT_FOCUS_ABSOLUTE_CONTROL`: distance to the focused target in
+    /// millimetres, as the device maps it. Only writable with auto focus off.
+    FocusAbsolute = ct(0x06, 5, U16), key "focus", name "Focus";
+    /// `CT_FOCUS_RELATIVE_CONTROL`: move focus toward near (1) or infinity
+    /// (-1) at a speed, or stop (0).
+    FocusRelative = ct(0x07, 6, Shape::DirectionSpeed), key "focus-move", name "Focus move";
+    /// `CT_FOCUS_AUTO_CONTROL`: continuous auto focus on (1) or off (0).
+    FocusAuto = ct(0x08, 17, Shape::Bool), key "focus-auto", name "Auto focus";
+    /// `CT_IRIS_ABSOLUTE_CONTROL`: aperture as f-stop times 100.
+    IrisAbsolute = ct(0x09, 7, U16), key "iris", name "Iris";
+    /// `CT_IRIS_RELATIVE_CONTROL`: open one step (1), close one step (-1),
+    /// or back to the default (0).
+    IrisRelative = ct(0x0a, 8, I8), key "iris-step", name "Iris step";
+    /// `CT_ZOOM_ABSOLUTE_CONTROL`: objective focal length, in device units
+    /// between the `GET_MIN` (widest) and `GET_MAX` (tightest) answers.
+    ZoomAbsolute = ct(0x0b, 9, U16), key "zoom", name "Zoom";
+    /// `CT_ZOOM_RELATIVE_CONTROL`: zoom toward telephoto (1) or wide (-1)
+    /// at a speed, optionally into digital zoom, or stop (0).
+    ZoomRelative = ct(0x0c, 10, Shape::ZoomRelative), key "zoom-move", name "Zoom move";
+    /// `CT_PANTILT_ABSOLUTE_CONTROL`: pan then tilt, signed arc-seconds
+    /// (see [`ARC_SECONDS_PER_DEGREE`](crate::ARC_SECONDS_PER_DEGREE)).
+    /// Positive pan turns right as seen from above, positive tilt points up.
+    PanTiltAbsolute = ct(0x0d, 11, Shape::PanTilt), key "pan-tilt", name "Pan and tilt";
+    /// `CT_PANTILT_RELATIVE_CONTROL`: for each axis a direction (1, -1, or
+    /// 0 to stop) and a speed. Keeps moving until told to stop.
+    PanTiltRelative = ct(0x0e, 12, Shape::PanTiltRelative), key "pan-tilt-move", name "Pan and tilt move";
+    /// `CT_ROLL_ABSOLUTE_CONTROL`: rotation about the optical axis, signed
+    /// degrees.
+    RollAbsolute = ct(0x0f, 13, I16), key "roll", name "Roll";
+    /// `CT_ROLL_RELATIVE_CONTROL`: roll clockwise (1) or counter-clockwise
+    /// (-1) at a speed, or stop (0).
+    RollRelative = ct(0x10, 14, Shape::DirectionSpeed), key "roll-move", name "Roll move";
+    /// `CT_PRIVACY_CONTROL`: privacy shutter closed (1) or open (0).
+    Privacy = ct(0x11, 18, Shape::Bool), key "privacy", name "Privacy shutter";
+
+    // Processing unit (UVC 1.1 section 4.2.2.3, selectors from table A-13).
+
+    /// `PU_BACKLIGHT_COMPENSATION_CONTROL`: 0 is off; higher values
+    /// compensate more for a bright background, in device-defined steps.
+    BacklightCompensation = pu(0x01, 8, U16), key "backlight", name "Backlight compensation";
+    /// `PU_BRIGHTNESS_CONTROL`: signed brightness offset, device units.
+    Brightness = pu(0x02, 0, I16), key "brightness", name "Brightness";
+    /// `PU_CONTRAST_CONTROL`: contrast, device units.
+    Contrast = pu(0x03, 1, U16), key "contrast", name "Contrast";
+    /// `PU_GAIN_CONTROL`: sensor gain (amplification), device units.
+    Gain = pu(0x04, 9, U16), key "gain", name "Gain";
+    /// `PU_POWER_LINE_FREQUENCY_CONTROL`: anti-flicker for mains lighting.
+    /// 0 disabled, 1 for 50 Hz, 2 for 60 Hz.
+    PowerLineFrequency = pu(0x05, 10, Shape::Enum), key "anti-flicker", name "Anti-flicker";
+    /// `PU_HUE_CONTROL`: signed hue rotation in hundredths of a degree.
+    /// Only writable with auto hue off.
+    Hue = pu(0x06, 2, I16), key "hue", name "Hue";
+    /// `PU_SATURATION_CONTROL`: colour saturation, device units.
+    Saturation = pu(0x07, 3, U16), key "saturation", name "Saturation";
+    /// `PU_SHARPNESS_CONTROL`: edge sharpening, device units.
+    Sharpness = pu(0x08, 4, U16), key "sharpness", name "Sharpness";
+    /// `PU_GAMMA_CONTROL`: gamma times 100.
+    Gamma = pu(0x09, 5, U16), key "gamma", name "Gamma";
+    /// `PU_WHITE_BALANCE_TEMPERATURE_CONTROL`: white balance as a colour
+    /// temperature in kelvin. Only writable with auto white balance off.
+    WhiteBalanceTemperature = pu(0x0a, 6, U16), key "white-balance", name "White balance";
+    /// `PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL`: automatic colour
+    /// temperature on (1) or off (0).
+    WhiteBalanceTemperatureAuto = pu(0x0b, 12, Shape::Bool), key "white-balance-auto", name "Auto white balance";
+    /// `PU_WHITE_BALANCE_COMPONENT_CONTROL`: white balance as separate
+    /// blue and red gains, an alternative to the colour temperature.
+    WhiteBalanceComponent = pu(0x0c, 7, Shape::WhiteBalanceComponent), key "white-balance-component", name "White balance (blue, red)";
+    /// `PU_WHITE_BALANCE_COMPONENT_AUTO_CONTROL`: automatic blue and red
+    /// gains on (1) or off (0).
+    WhiteBalanceComponentAuto = pu(0x0d, 13, Shape::Bool), key "white-balance-component-auto", name "Auto white balance (component)";
+    /// `PU_DIGITAL_MULTIPLIER_CONTROL`: how much digital zoom to apply,
+    /// between the `GET_MIN` and `GET_MAX` answers. The processing unit's
+    /// `wMaxMultiplier` ([`ProcessingUnit::max_multiplier`](crate::ProcessingUnit::max_multiplier))
+    /// is the largest zoom factor times 100.
+    DigitalMultiplier = pu(0x0e, 14, U16), key "digital-zoom", name "Digital zoom";
+    /// `PU_DIGITAL_MULTIPLIER_LIMIT_CONTROL`: the ceiling the digital zoom
+    /// factor may reach, in the same units as [`Control::DigitalMultiplier`].
+    DigitalMultiplierLimit = pu(0x0f, 15, U16), key "digital-zoom-limit", name "Digital zoom limit";
+    /// `PU_HUE_AUTO_CONTROL`: automatic hue on (1) or off (0).
+    HueAuto = pu(0x10, 11, Shape::Bool), key "hue-auto", name "Auto hue";
 }
 
 /// Where to send requests for one control on one device.
@@ -249,54 +290,6 @@ pub struct ControlAddress {
     pub unit_id: u8,
     pub interface: u8,
     pub selector: u8,
-}
-
-impl Control {
-    /// Stable kebab-case name, used by the CLI and in saved profiles.
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Control::ScanningMode => "scanning-mode",
-            Control::AeMode => "exposure-mode",
-            Control::AePriority => "exposure-priority",
-            Control::ExposureTimeAbsolute => "exposure",
-            Control::ExposureTimeRelative => "exposure-step",
-            Control::FocusAbsolute => "focus",
-            Control::FocusRelative => "focus-move",
-            Control::FocusAuto => "focus-auto",
-            Control::IrisAbsolute => "iris",
-            Control::IrisRelative => "iris-step",
-            Control::ZoomAbsolute => "zoom",
-            Control::ZoomRelative => "zoom-move",
-            Control::PanTiltAbsolute => "pan-tilt",
-            Control::PanTiltRelative => "pan-tilt-move",
-            Control::RollAbsolute => "roll",
-            Control::RollRelative => "roll-move",
-            Control::Privacy => "privacy",
-            Control::BacklightCompensation => "backlight",
-            Control::Brightness => "brightness",
-            Control::Contrast => "contrast",
-            Control::Gain => "gain",
-            Control::PowerLineFrequency => "anti-flicker",
-            Control::Hue => "hue",
-            Control::Saturation => "saturation",
-            Control::Sharpness => "sharpness",
-            Control::Gamma => "gamma",
-            Control::WhiteBalanceTemperature => "white-balance",
-            Control::WhiteBalanceTemperatureAuto => "white-balance-auto",
-            Control::WhiteBalanceComponent => "white-balance-component",
-            Control::WhiteBalanceComponentAuto => "white-balance-component-auto",
-            Control::DigitalMultiplier => "digital-zoom",
-            Control::DigitalMultiplierLimit => "digital-zoom-limit",
-            Control::HueAuto => "hue-auto",
-        }
-    }
-
-    /// The control named `key` (see [`Control::key`]).
-    #[must_use]
-    pub fn from_key(key: &str) -> Option<Control> {
-        Control::ALL.into_iter().find(|c| c.key() == key)
-    }
 }
 
 impl std::fmt::Display for Control {
