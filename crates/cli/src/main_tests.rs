@@ -9,7 +9,7 @@ use clap::error::ErrorKind;
 
 use super::*;
 use crate::commands::Hold;
-use crate::exit::{Exit, exit_for};
+use crate::exit::{Exit, Signal, exit_for};
 
 // ---- the command line ----------------------------------------------------
 
@@ -360,6 +360,9 @@ const ZOOM_MOVE: u16 = 0x0c00;
 const PAN_TILT: u16 = 0x0d00;
 const FOCUS: u16 = 0x0600;
 
+/// The SETs a [`Fake`] has seen: the selector and the bytes of each.
+type Sets = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
+
 /// Answers GETs from a table and records every SET sent. Anything
 /// unanswered, and any SET to a selector in `refuse`, stalls. A GET in
 /// `silent` times out, and so do the first `lost_sets` SETs, after the
@@ -371,7 +374,7 @@ struct Fake {
     refuse: HashSet<u16>,
     silent: HashSet<(RequestCode, u16)>,
     lost_sets: Cell<usize>,
-    sets: Rc<RefCell<Vec<(u16, Vec<u8>)>>>,
+    sets: Sets,
     released: Rc<Cell<Option<usize>>>,
 }
 
@@ -439,7 +442,7 @@ impl Transport for Fake {
 #[derive(Debug, Clone, Copy)]
 struct Script {
     finish: bool,
-    caught: Option<Exit>,
+    caught: Option<Signal>,
     panic: bool,
 }
 
@@ -457,7 +460,7 @@ impl Script {
 struct FakeHold {
     script: Script,
     waits: Rc<RefCell<Vec<Duration>>>,
-    sets: Rc<RefCell<Vec<(u16, Vec<u8>)>>>,
+    sets: Sets,
     released: Rc<Cell<Option<usize>>>,
 }
 
@@ -468,16 +471,16 @@ impl Drop for FakeHold {
 }
 
 impl Hold for FakeHold {
-    fn wait(&mut self, duration: Duration) -> bool {
+    fn wait(&mut self, duration: Duration) -> Option<Signal> {
         self.waits.borrow_mut().push(duration);
         assert!(!self.script.panic, "the wait panicked");
-        self.script.finish
+        (!self.script.finish).then_some(Signal::Interrupt)
     }
 
-    fn caught(&self) -> Option<Exit> {
+    fn caught(&self) -> Option<Signal> {
         self.script
             .caught
-            .or((!self.script.finish).then_some(Exit::Interrupted))
+            .or((!self.script.finish).then_some(Signal::Interrupt))
     }
 }
 
@@ -770,9 +773,9 @@ fn an_interrupted_move_still_stops() {
 #[test]
 fn a_signal_after_the_wait_is_still_reported_after_the_stop() {
     for (caught, exit, words) in [
-        (Exit::Interrupted, Exit::Interrupted, "interrupted"),
-        (Exit::Terminated, Exit::Terminated, "terminated"),
-        (Exit::HungUp, Exit::HungUp, "hung up"),
+        (Signal::Interrupt, Exit::Interrupted, "interrupted"),
+        (Signal::Terminate, Exit::Terminated, "terminated"),
+        (Signal::HangUp, Exit::HungUp, "hung up"),
     ] {
         let fake = Fake::default();
         let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), &fake);

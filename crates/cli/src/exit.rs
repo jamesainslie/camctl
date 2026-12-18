@@ -53,6 +53,39 @@ impl Exit {
     }
 }
 
+/// A signal that ended a timed move, after camctl sent the stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// Ctrl-C (SIGINT).
+    Interrupt,
+    /// SIGTERM, as `kill` sends by default.
+    Terminate,
+    /// SIGHUP: the terminal closed.
+    HangUp,
+}
+
+impl Signal {
+    /// The exit status camctl ends with.
+    #[must_use]
+    pub const fn exit(self) -> Exit {
+        match self {
+            Signal::Interrupt => Exit::Interrupted,
+            Signal::Terminate => Exit::Terminated,
+            Signal::HangUp => Exit::HungUp,
+        }
+    }
+
+    /// What happened, as the error line says it.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Signal::Interrupt => "interrupted",
+            Signal::Terminate => "terminated",
+            Signal::HangUp => "hung up",
+        }
+    }
+}
+
 /// The exit status section of `camctl --help`.
 pub const HELP: &str = "\
 Exit status:
@@ -91,10 +124,9 @@ pub fn rejected(message: impl Into<String>) -> anyhow::Error {
     fail(Exit::Rejected, message)
 }
 
-/// A signal stopped the command: `exit` is [`Exit::Interrupted`],
-/// [`Exit::Terminated`] or [`Exit::HungUp`].
-pub fn signalled(exit: Exit, message: impl Into<String>) -> anyhow::Error {
-    fail(exit, message)
+/// A signal stopped the command, which exits as [`Signal::exit`] says.
+pub fn signalled(signal: Signal, message: impl Into<String>) -> anyhow::Error {
+    fail(signal.exit(), message)
 }
 
 /// Print `line` to stderr on camctl's way out. After the terminal has
@@ -209,14 +241,21 @@ mod tests {
         assert_eq!(exit_for(&usage("bad")), Exit::Usage);
         assert_eq!(exit_for(&no_camera("none")), Exit::NoCamera);
         assert_eq!(exit_for(&rejected("no")), Exit::Rejected);
-        assert_eq!(
-            exit_for(&signalled(Exit::Interrupted, "^C")),
-            Exit::Interrupted
-        );
-        assert_eq!(
-            exit_for(&signalled(Exit::Terminated, "TERM")),
-            Exit::Terminated
-        );
+        for (signal, exit) in [
+            (Signal::Interrupt, Exit::Interrupted),
+            (Signal::Terminate, Exit::Terminated),
+            (Signal::HangUp, Exit::HungUp),
+        ] {
+            assert_eq!(signal.exit(), exit);
+            assert_eq!(exit_for(&signalled(signal, "stopped")), exit);
+        }
+    }
+
+    #[test]
+    fn each_signal_says_what_happened() {
+        assert_eq!(Signal::Interrupt.words(), "interrupted");
+        assert_eq!(Signal::Terminate.words(), "terminated");
+        assert_eq!(Signal::HangUp.words(), "hung up");
     }
 
     #[test]

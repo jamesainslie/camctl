@@ -14,7 +14,7 @@ fn usage_error_into(stderr: OwnedFd) -> ExitStatus {
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .status()
-        .unwrap()
+        .expect("camctl should start")
 }
 
 #[test]
