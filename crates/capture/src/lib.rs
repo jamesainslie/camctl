@@ -12,8 +12,8 @@ mod session;
 mod slot;
 
 pub use session::{
-    Authorization, CaptureError, Device, DeviceKind, Frame, Opened, Session, authorization,
-    device_notifications, devices, encoding_of, request_access, unique_id_of,
+    Authorization, CaptureError, Device, DeviceKind, Frame, OpenHandle, Opened, Pending, Session,
+    authorization, device_notifications, devices, encoding_of, request_access, unique_id_of,
 };
 
 #[cfg(test)]

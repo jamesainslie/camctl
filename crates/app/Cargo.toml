@@ -24,7 +24,6 @@ objc2-service-management = { version = "0.3", default-features = false, features
 block2 = "0.6"
 raw-window-handle = "0.6"
 futures = "0.3"
-dispatch2 = "0.3"
 thiserror.workspace = true
 libc = "0.2"
 
