@@ -1,0 +1,53 @@
+//! Durations on the command line: `300ms`, `2s`, `1.5s`, `1m`.
+
+use std::time::Duration;
+
+/// Parse a positive duration: a number followed by `ms`, `s` or `m`.
+pub fn parse(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let scale = match unit {
+        "ms" => 0.001,
+        "s" => 1.0,
+        "m" => 60.0,
+        "" => return Err(format!("{text:?} needs a unit, such as 300ms or 2s")),
+        _ => return Err(format!("{text:?} is not a duration such as 300ms or 2s")),
+    };
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} is not a duration such as 300ms or 2s"))?;
+    if value <= 0.0 {
+        return Err(format!("{text:?} is not a positive duration"));
+    }
+    Duration::try_from_secs_f64(value * scale).map_err(|_| format!("{text:?} is too long"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units() {
+        assert_eq!(parse("300ms").unwrap(), Duration::from_millis(300));
+        assert_eq!(parse("2s").unwrap(), Duration::from_secs(2));
+        assert_eq!(parse("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse("1m").unwrap(), Duration::from_secs(60));
+        assert_eq!(parse(" 250ms ").unwrap(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_bare_number_needs_a_unit() {
+        let err = parse("300").unwrap_err();
+        assert!(err.contains("needs a unit"), "{err}");
+    }
+
+    #[test]
+    fn nonsense_is_refused() {
+        for bad in ["", "ms", "-1s", "0s", "1h", "1.2.3s", "fast", "1e400s"] {
+            assert!(parse(bad).is_err(), "{bad} parsed");
+        }
+    }
+}

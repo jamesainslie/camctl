@@ -307,44 +307,101 @@ tail -f /tmp/camctl.log
 ## CLI usage
 
 ```text
-camctl [-c N] <command>
+camctl [-c CAMERA] [--json] <command>
 ```
 
-`-c`, `--camera` selects a camera by its index from `camctl list` (default `0`). The flag is global, so it may appear before or after the command.
+`-c`, `--camera` picks the camera (default: the first in `camctl list`). The flag is global, so it may appear before or after the command. It takes any of:
+
+| Form | Example | Picks |
+|------|---------|-------|
+| Index | `-c 1` | The camera at that index in `camctl list` |
+| `VID:PID` in hex | `-c 3564:fef9` | The camera with those USB IDs |
+| Location in hex | `-c 0x00122400` | The camera at that USB location, as `camctl list` shows it. Tells identical cameras apart |
+| Part of the name | `-c tiny` | The camera whose name contains the text, in any case |
+
+A selector that matches no camera, or several, fails and lists the cameras.
 
 | Command | Description |
 |---------|-------------|
-| `camctl list` | Connected UVC cameras, ordered by USB location: index, product name, `VID:PID` and IOKit location ID |
+| `camctl list` | Connected UVC cameras, ordered by USB location: index, product name, `VID:PID` and location. With none, prints nothing and exits 0 (a note goes to stderr) |
 | `camctl controls` | Every control the camera advertises, with its current value and its range, step and default where the camera reports them |
 | `camctl formats` | Streaming formats, frame sizes and frame rates from the USB descriptors |
-| `camctl get <control>` | Read one control |
-| `camctl set <control> <value>` | Write one control, then print the value read back |
-| `camctl point <right> <up>` | Point the camera, in degrees right and up from centre, on every camera |
+| `camctl get <control>` | Read one control, printed in the form `set` takes |
+| `camctl set <control> <value>` | Write one control, then print the value read back. A value outside the camera's range is refused, naming the range |
+| `camctl set <control> --by <change>` | Change a numeric control by an amount, stopping at the ends of its range |
+| `camctl set <key>-move <value> --for <duration>` | Start a relative move, then stop it after the duration (`300ms`, `2s`, `1m`) |
+| `camctl point` | Print where the camera points, in degrees right and up, and its zoom: `right -10 up -5.5 zoom 40` |
+| `camctl point <right> <up>` | Point the camera, in degrees right and up from centre, the same on every camera |
+| `camctl point --by <right> <up>` | Turn by that many degrees from where the camera points, stopping at the ends of its range |
 | `camctl home` | Pan and tilt to 0, and zoom all the way out |
 | `camctl sleep` | Turn the lens down, with pan centred, to put the camera to sleep. Zoom is left alone. Needs absolute pan and tilt with a readable range |
-| `camctl wake` | Pan and tilt to 0, zoom left alone. Unlike the app's **Wake**, it does not return to the earlier aim. A Tiny 2 Lite in its own sleep ignores this and wakes when an app opens its video |
+| `camctl wake` | Back to the pan, tilt and zoom camctl.app last saved for this camera (read from `defaults read us.ainslies.camctl`), or to centre with zoom left alone when it saved none. A Tiny 2 Lite in its own sleep ignores this and wakes when an app opens its video |
+| `camctl dump-descriptor > camera.bin` | Write the camera's raw USB configuration descriptor, for test fixtures. Refuses to write to a terminal |
+| `camctl completions <shell>` | Print a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell` |
+
+`point` and `pan-tilt` count pan differently. `point` always takes and prints degrees right and up. `get pan-tilt` and `set pan-tilt` use the camera's own numbers, and an OBSBOT turns left for a positive pan, so on an OBSBOT `get pan-tilt` and `point` disagree in the sign of the pan.
 
 ### Examples
 
 ```sh
-camctl list                          # find the camera index
-camctl -c 1 controls                 # controls of the second camera
+camctl list                          # find the camera
+camctl -c tiny controls              # controls of the camera named like "tiny"
 camctl formats
 camctl point -20 5                   # 20 degrees left, 5 degrees up
-camctl get pan-tilt                  # the camera's own values (an OBSBOT shows pan 20.0°)
-camctl set pan-tilt -20,5            # the same move through set
+camctl point                         # right -20 up 5 zoom 0
+camctl point --by 5 0                # 5 degrees further right
+camctl get pan-tilt                  # the camera's own values (an OBSBOT shows 20,5)
+camctl set pan-tilt 20,5             # the same aim through set, on an OBSBOT
 camctl set zoom 40
+camctl set zoom --by -5
 camctl set brightness -5
 camctl set focus-auto on
 camctl set anti-flicker 60
 camctl set exposure-mode manual
 camctl set pan-tilt-move 1,5,-1,3    # starts a relative move
 camctl set pan-tilt-move 0,0,0,0     # stops it
+camctl set zoom-move 1,3 --for 500ms # zooms in for half a second, then stops
 camctl home
 camctl sleep                         # lens down; a Tiny 2 Lite enters its own sleep
+camctl wake                          # back to where camctl.app left it
 ```
 
-Negative values parse as values, not flags, so `camctl point -20 5` and `camctl set brightness -5` need no `--`. `set` prints the value read back as `key = value`. Relative controls often cannot be read, in which case `set` reports that the write succeeded and the read-back was unavailable. Relative moves (`*-move`) continue until a stop is sent.
+Negative values parse as values, not flags, so `camctl point -20 5` and `camctl set brightness -5` need no `--`. A leading `+` is refused on an absolute value, with a hint to use `--by`. `set` prints the value read back as `key = value`. Relative controls often cannot be read, in which case `set` reports that the write succeeded and the read-back was unavailable. Relative moves (`*-move`) continue until a stop is sent, unless `--for` sends it; Ctrl-C during `--for` still sends the stop.
+
+When the camera refuses a write, camctl says why when it can: ``focus is under auto control; run `camctl set focus-auto off` first``.
+
+### JSON
+
+`--json` prints JSON from `list`, `controls`, `formats`, `get` and `point` with no arguments. Control values are strings in the form `set` takes, or `null` when the camera does not report them.
+
+| Command | Shape |
+|---------|-------|
+| `list` | `[{"index", "name", "vendor_id", "product_id", "location"}]`, IDs as 4 hex digits, location as `0x` and 8 hex digits |
+| `controls` | `[{"key", "name", "value", "min", "max", "step", "default", "error"}]` |
+| `get` | `{"key", "name", "value", "min", "max", "step", "default", "error"}` |
+| `formats` | `[{"format", "width", "height", "fps"}]` |
+| `point` | `{"right", "up", "zoom"}`, numbers or `null` |
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | Any other failure, such as output that could not be written |
+| 2 | Usage: an unknown command, control or option, or a value in the wrong form |
+| 3 | No camera: nothing connected, or nothing matches `--camera` |
+| 4 | Rejected: the camera lacks the control, or the value is out of range or refused |
+| 5 | Device: the camera or its USB link failed (timeout, disconnect, bad answer) |
+| 130 | Interrupted: Ctrl-C during `set --for`, after the stop was sent |
+
+### Shell completions
+
+The Homebrew formula installs bash, zsh and fish completions. Otherwise, for example:
+
+```sh
+camctl completions zsh > "${fpath[1]}/_camctl"
+camctl completions fish > ~/.config/fish/completions/camctl.fish
+```
 
 ### Control keys and values
 
