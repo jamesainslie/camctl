@@ -531,8 +531,8 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
         }
         StatusEvent::ShowShortcuts => {
             show_preview(cx);
-            // Mid-switch, the preview is the closing one.
-            if cx.global::<Shell>().phase.is_switching() {
+            // Mid-switch or quitting, the preview is the closing one.
+            if cx.global::<Shell>().phase.is_busy() {
                 return;
             }
             if let Some((_, preview)) = cx.global::<Shell>().preview.clone() {
