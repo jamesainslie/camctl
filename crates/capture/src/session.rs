@@ -27,17 +27,18 @@
 //! 3. An `AVCaptureDevice` is shared by every session on that camera.
 //!    `lockForConfiguration` gives exclusive access against other
 //!    applications, not against other threads of this one, so camctl
-//!    serializes its own configuration changes with a process-wide mutex
-//!    (see `exclusively`).
+//!    serializes its own configuration changes of each camera with a
+//!    per-camera mutex (see `exclusively`).
 //! 4. Retain and release are atomic, so a retain may be taken and released
 //!    on any thread.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use block2::RcBlock;
 use camctl_uvc::UsbIdentity;
@@ -201,6 +202,14 @@ impl Device {
             name: name.to_string(),
             inner,
         }
+    }
+
+    /// The key of this camera's lock in [`CONFIGURING`]: its unique ID,
+    /// read from AVFoundation rather than the public field, which a caller
+    /// could change, so every `Device` for one camera shares one lock.
+    fn configuring_key(&self) -> String {
+        // SAFETY: a property read on a live device.
+        unsafe { self.inner.uniqueID() }.to_string()
     }
 
     /// The USB camera's identity read from its unique ID, or `None` for a
@@ -485,30 +494,62 @@ fn frame_duration_at_most(ranges: &[RateRange], max_fps: f64) -> Option<CMTime> 
         })
 }
 
-/// Held around every change camctl makes to a device's configuration, in
-/// any session and on any thread. `lockForConfiguration` keeps other
-/// applications out but not other threads of this one, so without this two
-/// opens of one camera (or an open and [`Session::configure_for`]) could
-/// interleave their format and frame rate changes.
-static CONFIGURING: Mutex<()> = Mutex::new(());
+/// One lock per camera, keyed by its unique ID, held around every change
+/// camctl makes to that camera's configuration, in any session and on any
+/// thread. `lockForConfiguration` keeps other applications out but not
+/// other threads of this one, so without it two opens of one camera (or an
+/// open and [`Session::configure_for`]) could interleave their format and
+/// frame rate changes. Each camera has its own lock so that one stuck in a
+/// format change (a wedged camera) holds up only changes to itself, not an
+/// open of another camera. The map keeps one entry per camera configured
+/// since launch, a handful at most.
+static CONFIGURING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
 
-/// Run `f` while no other configuration change of this process runs.
-fn exclusively<T>(f: impl FnOnce() -> T) -> T {
-    // The mutex guards no data, so a panic while it was held leaves
-    // nothing inconsistent behind.
-    let _held = CONFIGURING.lock().unwrap_or_else(PoisonError::into_inner);
+/// Run `f` while no other configuration change of the camera with
+/// `unique_id` runs in this process. Changes to other cameras go on
+/// meanwhile.
+fn exclusively<T>(unique_id: &str, f: impl FnOnce() -> T) -> T {
+    // The outer lock is held only to find or add this camera's lock, never
+    // while waiting for it. Neither mutex guards data a panic could leave
+    // half changed, so a poisoned one is used as is.
+    let camera = CONFIGURING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(unique_id.to_owned())
+        .or_default()
+        .clone();
+    let _held = camera.lock().unwrap_or_else(PoisonError::into_inner);
     f()
+}
+
+/// [`exclusively`] for an open, which may be cancelled while it waits for
+/// the camera's lock: once the lock is held, `f` runs only if `cancelled`
+/// is still clear, and otherwise the open reports
+/// [`CaptureError::Cancelled`] without touching the camera.
+fn exclusively_unless_cancelled<T>(
+    cancelled: &AtomicBool,
+    unique_id: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, CaptureError> {
+    exclusively(unique_id, || {
+        if cancelled.load(Ordering::Acquire) {
+            Err(CaptureError::Cancelled)
+        } else {
+            Ok(f())
+        }
+    })
 }
 
 /// Stream the format `policy::choose` picks for `want` from `device`, at
 /// the fastest supported rate no higher than [`PREVIEW_MAX_FPS`]. Blocks
-/// while the camera switches, and while any other configuration change
-/// runs. See [`Session::configure_for`].
+/// while the camera switches, and while any other configuration change of
+/// the same camera runs. See [`Session::configure_for`].
 fn configure(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureError> {
-    exclusively(|| configure_now(device, want))
+    exclusively(&device.configuring_key(), || configure_now(device, want))
 }
 
-/// [`configure`], with [`CONFIGURING`] held.
+/// [`configure`], with the camera's lock in [`CONFIGURING`] held.
 fn configure_now(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureError> {
     if device.in_use_by_another_app() {
         return Ok(None);
@@ -529,8 +570,9 @@ fn configure_now(device: &Device, want: Want) -> Result<Option<Candidate>, Captu
     // it unwind into Rust, and unlock either way.
     let result = objc2::exception::catch(AssertUnwindSafe(|| {
         // SAFETY: the device is locked for configuration, the format comes
-        // from the device's own list, and `CONFIGURING` keeps every other
-        // change camctl makes out until the duration below is set too.
+        // from the device's own list, and this camera's lock in
+        // `CONFIGURING` keeps every other change camctl makes to it out
+        // until the duration below is set too.
         unsafe { av.setActiveFormat(format) };
         if let Some(duration) = duration {
             // SAFETY: still locked, and the duration comes from (or lies
@@ -588,12 +630,14 @@ enum Source {
 struct SourceToQueue(Source);
 // SAFETY: as the module's Threads notes give: the only thread-affine
 // content is the `Device`'s AVCaptureDevice, which is not bound to a
-// thread. The queue reads its properties and changes its configuration
-// only while holding `CONFIGURING`, the one thing that keeps the other
-// users of the shared device (other sessions, `configure_for` on another
-// thread) from changing it at the same time. A caller's own clone of the
-// `Device` only reads properties, which AVFoundation itself updates from
-// its own threads. Retain and release are atomic.
+// thread. The queue reads the formats it chooses from and changes the
+// configuration only while holding this camera's lock in `CONFIGURING`
+// (keyed by its unique ID, so every `Device` for the camera shares it), the
+// one thing that keeps the other users of the shared device (other
+// sessions, `configure_for` on another thread) from changing it at the
+// same time. A caller's own clone of the `Device` only reads properties,
+// which AVFoundation itself updates from its own threads. Retain and
+// release are atomic.
 unsafe impl Send for SourceToQueue {}
 
 impl SourceToQueue {
@@ -746,12 +790,14 @@ fn add_input_and_output(
 /// The steps of an open, each skipped once `cancelled` is set: `find` the
 /// camera, `build` a session for it, then `configure` the camera. A
 /// cancelled open reports [`CaptureError::Cancelled`] and leaves the
-/// camera's format alone.
+/// camera's format alone. `configure` may wait for the camera's lock, so
+/// it checks `cancelled` again once it holds it (see
+/// [`exclusively_unless_cancelled`]) and returns `Cancelled` itself.
 fn staged<D, P, F>(
     cancelled: &AtomicBool,
     find: impl FnOnce() -> Result<D, CaptureError>,
     build: impl FnOnce(D) -> Result<P, CaptureError>,
-    configure: impl FnOnce(&P) -> F,
+    configure: impl FnOnce(&P) -> Result<F, CaptureError>,
 ) -> Result<(P, F), CaptureError> {
     let go_on = || {
         if cancelled.load(Ordering::Acquire) {
@@ -765,7 +811,7 @@ fn staged<D, P, F>(
     go_on()?;
     let parts = build(device)?;
     go_on()?;
-    let format = configure(&parts);
+    let format = configure(&parts)?;
     Ok((parts, format))
 }
 
@@ -794,7 +840,11 @@ fn open_on_queue(
             }
         },
         |device| Parts::build(device, wake, queue),
-        |parts| configure(&parts.device, want),
+        |parts| {
+            exclusively_unless_cancelled(cancelled, &parts.device.configuring_key(), || {
+                configure_now(&parts.device, want)
+            })
+        },
     )
     .map(|(parts, format)| (Pending(parts), format))
 }
@@ -874,8 +924,11 @@ pub struct Opened {
 /// A cancelled open skips every step it has not started (finding the
 /// camera, opening it, setting its format), so it does not change the
 /// camera's format unless it was already doing so, and its `done` gets
-/// [`CaptureError::Cancelled`] in place of a session. A cancel made on the
-/// main thread before `done` is called always wins, since both run there.
+/// [`CaptureError::Cancelled`] in place of a session. An open still waiting
+/// for another change of the same camera to finish has not started setting
+/// its format, so a cancel then leaves the format alone too. A cancel made
+/// on the main thread before `done` is called always wins, since both run
+/// there.
 #[derive(Debug)]
 #[must_use = "dropping the handle cancels the open"]
 pub struct OpenHandle {
@@ -956,6 +1009,20 @@ impl Session {
     /// Dropping the returned handle cancels the open (see [`OpenHandle`]).
     /// Before opening a camera again, drop or stop any session already on
     /// it, so the two do not fight over its format.
+    ///
+    /// An open that never finishes (a wedged camera) cannot be stopped:
+    /// cancelling it, or giving up on it, only means its result is thrown
+    /// away if it ever comes. Every open runs on a capture queue of its own,
+    /// so a later open never queues behind a stuck one. Format changes are
+    /// serialized per camera, though, so an open stuck setting its camera's
+    /// format makes a later open of the same camera (and
+    /// [`Session::configure_for`] on it) wait for that change before
+    /// configuring, and `done` is not called until it ends. Cancelling the
+    /// later open does not end its wait either; it reports
+    /// [`CaptureError::Cancelled`] once the stuck change returns. Opens of
+    /// other cameras are not held up. An open stuck before it sets the
+    /// format (finding or opening the camera) holds no camctl lock, so it
+    /// holds up nothing in camctl, whatever AVFoundation itself does.
     ///
     /// `wake` is called on the capture queue, as for [`Session::new`].
     pub fn open(
@@ -1064,8 +1131,9 @@ impl Session {
     /// another app is using the camera, since changing it would change
     /// their stream too. Returns what is being streamed when camctl set it.
     /// Blocks while the camera switches, and while another session (or an
-    /// open in flight) configures a camera, since camctl makes one
-    /// configuration change at a time.
+    /// open in flight) configures the same camera, since camctl makes one
+    /// configuration change of a camera at a time. Changes to other cameras
+    /// do not hold it up.
     pub fn configure_for(&self, want: Want) -> Result<Option<Candidate>, CaptureError> {
         configure(&self.device, want)
     }
@@ -1381,9 +1449,36 @@ mod tests {
         );
         open.cancel();
         queue.resume();
-        // Not NotConnected: it never looked for the camera.
+        // Cancelled however far the queue got, since delivery checks the
+        // flag too. Whether the queue skipped its steps is tested on its
+        // own, by the open_on_queue test below.
         let error = rx.recv_timeout(WAIT).expect("done runs");
         assert!(matches!(error, Some(CaptureError::Cancelled)), "{error:?}");
+    }
+
+    #[test]
+    fn an_open_cancelled_before_its_steps_never_looks_for_the_camera() {
+        let open = |cancelled: bool| {
+            open_on_queue(
+                missing(),
+                WANT,
+                Box::new(|| {}),
+                capture_queue(),
+                &AtomicBool::new(cancelled),
+            )
+        };
+        // Not NotConnected: it never looked for the camera.
+        let built = open(true);
+        assert!(matches!(built, Err(CaptureError::Cancelled)), "{built:?}");
+        // The same open, not cancelled, does look, and finds nothing.
+        let built = open(false);
+        assert!(
+            matches!(
+                built,
+                Err(CaptureError::NotAuthorized | CaptureError::NotConnected)
+            ),
+            "{built:?}"
+        );
     }
 
     #[test]
@@ -1414,6 +1509,9 @@ mod tests {
 
     /// Run [`staged`] with steps that log themselves, cancelling the open
     /// while the step named `cancel_in` runs (or before any, for "start").
+    /// The configure step waits for its camera's configuration lock
+    /// ("wait") before it changes anything ("configure"), as an open's
+    /// does.
     fn steps_run(cancel_in: &str) -> (Vec<&'static str>, Result<(), CaptureError>) {
         let cancelled = AtomicBool::new(cancel_in == "start");
         let ran = std::cell::RefCell::new(Vec::new());
@@ -1433,7 +1531,12 @@ mod tests {
                 step("build");
                 Ok(())
             },
-            |()| step("configure"),
+            |()| {
+                step("wait");
+                exclusively_unless_cancelled(&cancelled, "test.camctl.steps", || {
+                    step("configure");
+                })
+            },
         )
         .map(|((), ())| ());
         (ran.into_inner(), result)
@@ -1453,9 +1556,16 @@ mod tests {
             ran == ["find", "build"] && cancelled(&result),
             "{ran:?} {result:?}"
         );
+        // Cancelled while waiting for the camera's configuration lock: the
+        // format is left alone too.
+        let (ran, result) = steps_run("wait");
+        assert!(
+            ran == ["find", "build", "wait"] && cancelled(&result),
+            "{ran:?} {result:?}"
+        );
         let (ran, result) = steps_run("never");
         assert!(
-            ran == ["find", "build", "configure"] && result.is_ok(),
+            ran == ["find", "build", "wait", "configure"] && result.is_ok(),
             "{ran:?} {result:?}"
         );
     }
@@ -1560,7 +1670,7 @@ mod tests {
                 let (inside, most) = (inside.clone(), most.clone());
                 std::thread::spawn(move || {
                     for _ in 0..5 {
-                        exclusively(|| {
+                        exclusively("test.camctl.overlap", || {
                             let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                             most.fetch_max(now, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(2));
@@ -1578,9 +1688,93 @@ mod tests {
 
     #[test]
     fn a_panic_while_configuring_does_not_wedge_later_changes() {
-        let panicked = std::thread::spawn(|| exclusively(|| panic!("a bug mid-change"))).join();
+        let id = "test.camctl.panic";
+        let panicked =
+            std::thread::spawn(move || exclusively(id, || panic!("a bug mid-change"))).join();
         assert!(panicked.is_err());
-        assert_eq!(exclusively(|| 7), 7);
+        assert_eq!(exclusively(id, || 7), 7);
+    }
+
+    /// Hold `unique_id`'s configuration lock on another thread, as a
+    /// change that never finishes would, until the returned sender is
+    /// dropped. Returns once the lock is held.
+    fn hold(unique_id: &'static str) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            exclusively(unique_id, || {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        held_rx.recv_timeout(WAIT).expect("the lock is taken");
+        (release_tx, holder)
+    }
+
+    /// Take `unique_id`'s configuration lock on another thread; the
+    /// receiver hears once it has.
+    fn take(unique_id: &'static str) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            exclusively(unique_id, || {
+                let _ = tx.send(());
+            });
+        });
+        rx
+    }
+
+    #[test]
+    fn configuring_one_camera_does_not_wait_for_another() {
+        let (release, holder) = hold("test.camctl.wedged");
+        take("test.camctl.other")
+            .recv_timeout(WAIT)
+            .expect("another camera configures while the first is stuck");
+        drop(release);
+        holder.join().expect("the holder finishes");
+    }
+
+    #[test]
+    fn configuring_a_camera_waits_for_its_own_change_in_progress() {
+        let (release, holder) = hold("test.camctl.busy");
+        let taken = take("test.camctl.busy");
+        assert!(
+            taken.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second change of the same camera waits"
+        );
+        drop(release);
+        taken
+            .recv_timeout(WAIT)
+            .expect("and goes ahead once the first ends");
+        holder.join().expect("the holder finishes");
+    }
+
+    #[test]
+    fn an_open_cancelled_while_waiting_to_configure_changes_nothing() {
+        let id = "test.camctl.cancel-wait";
+        let (release, holder) = hold(id);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let cancelled = cancelled.clone();
+            std::thread::spawn(move || {
+                let mut configured = false;
+                let result = exclusively_unless_cancelled(&cancelled, id, || configured = true);
+                let _ = tx.send((result, configured));
+            })
+        };
+        // Whether or not the waiter has reached the lock yet, it cannot
+        // take it before the release below, so the cancel lands while it
+        // waits.
+        cancelled.store(true, Ordering::Release);
+        drop(release);
+        let (result, configured) = rx.recv_timeout(WAIT).expect("the waiter gets the lock");
+        assert!(matches!(result, Err(CaptureError::Cancelled)), "{result:?}");
+        assert!(!configured, "the camera's format was changed");
+        waiter.join().expect("the waiter finishes");
+        holder.join().expect("the holder finishes");
+        // Not cancelled, the change runs.
+        let result = exclusively_unless_cancelled(&AtomicBool::new(false), id, || 7);
+        assert!(matches!(result, Ok(7)), "{result:?}");
     }
 
     #[expect(

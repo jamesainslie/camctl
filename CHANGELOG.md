@@ -100,7 +100,8 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   camera's video format afterwards.
 - camctl changes one camera's format at a time, so two opens of the same
   camera can no longer leave it streaming a format neither asked for, or
-  fail with a spurious format error.
+  fail with a spurious format error. A camera stuck changing its format
+  holds up only itself, so switching to another camera still works.
 - Reconnect Camera, Sleep Camera and the Mac waking no longer act on
   the closing preview when you quit during a camera switch, and
   Reconnect Camera or choosing a camera while quitting no longer opens
