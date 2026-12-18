@@ -26,16 +26,30 @@ const VS_FRAME_FRAME_BASED: u8 = 0x11;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParseError {
+    /// The buffer ends before a descriptor, or a field inside one, does:
+    /// a short read of the configuration or a malformed `bLength`.
     #[error("descriptor at byte {offset} needs {needed} bytes, {available} available")]
     Truncated {
+        /// Where the descriptor starts in the configuration buffer.
         offset: usize,
+        /// Bytes the parser needed, counted from `offset`.
         needed: usize,
+        /// Bytes actually present, counted from `offset`.
         available: usize,
     },
+    /// A descriptor's `bLength` is zero, which would never advance. Parsing
+    /// stops there.
     #[error("zero-length descriptor at byte {offset}")]
-    ZeroLength { offset: usize },
+    ZeroLength {
+        /// Where the bad descriptor starts in the configuration buffer.
+        offset: usize,
+    },
+    /// The configuration has no interface of class `CC_VIDEO` and subclass
+    /// `SC_VIDEOCONTROL`, so the device is not a UVC camera.
     #[error("no UVC video control interface in this configuration")]
     NoVideoControl,
+    /// The video control interface lacks its `VC_HEADER` descriptor, so
+    /// there is no UVC version or list of streaming interfaces.
     #[error("the video control interface has no class-specific header")]
     MissingHeader,
 }
@@ -52,6 +66,7 @@ impl ControlBitmap {
         self.0.get(byte).is_some_and(|b| (b >> (bit % 8)) & 1 == 1)
     }
 
+    /// The bitmap as it appears in the descriptor, low byte first.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.0
@@ -64,32 +79,50 @@ impl From<Vec<u8>> for ControlBitmap {
     }
 }
 
+/// The camera terminal: the first `VC_INPUT_TERMINAL` of type
+/// `ITT_CAMERA`, which owns the optical controls (exposure, focus, zoom,
+/// pan, tilt, roll).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraTerminal {
+    /// `bTerminalID`: the unit id camera terminal requests address.
     pub id: u8,
+    /// `bmControls`: which camera terminal controls the device implements.
     pub controls: ControlBitmap,
 }
 
+/// A `VC_PROCESSING_UNIT`, which owns the image controls (brightness,
+/// white balance, digital zoom). Control requests go to the first one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessingUnit {
+    /// `bUnitID`: the unit id processing unit requests address.
     pub id: u8,
+    /// `bSourceID`: the terminal or unit feeding this one.
     pub source_id: u8,
     /// wMaxMultiplier: digital zoom limit times 100.
     pub max_multiplier: u16,
+    /// `bmControls`: which processing unit controls the device implements.
     pub controls: ControlBitmap,
 }
 
 /// A vendor extension unit. Listed for completeness, never driven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionUnit {
+    /// `bUnitID`.
     pub id: u8,
+    /// `guidExtensionCode`, in descriptor byte order. Identifies the
+    /// vendor's control set.
     pub guid: [u8; 16],
+    /// `bNumControls`: how many vendor controls the unit has.
     pub num_controls: u8,
+    /// `bmControls`: which of the vendor controls are implemented. Their
+    /// meaning is vendor-defined.
     pub controls: ControlBitmap,
 }
 
+/// The encoding of a video streaming format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatKind {
+    /// Motion JPEG (`VS_FORMAT_MJPEG`).
     Mjpeg,
     /// Uncompressed, with the `FourCC` from the format GUID (e.g. `YUY2`).
     Uncompressed([u8; 4]),
@@ -100,16 +133,35 @@ pub enum FormatKind {
 /// Frame intervals in 100 ns units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameIntervals {
+    /// A fixed list of supported intervals, as listed in the descriptor
+    /// (`bFrameIntervalType` greater than zero).
     Discrete(Vec<u32>),
-    Continuous { min: u32, max: u32, step: u32 },
+    /// Any interval from `min` to `max` in increments of `step`
+    /// (`bFrameIntervalType` zero).
+    Continuous {
+        /// `dwMinFrameInterval`: the shortest interval, so the highest
+        /// frame rate.
+        min: u32,
+        /// `dwMaxFrameInterval`: the longest interval, so the lowest frame
+        /// rate.
+        max: u32,
+        /// `dwFrameIntervalStep`: the granularity between them.
+        step: u32,
+    },
 }
 
+/// One frame size of a format, with the frame rates it supports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// `bFrameIndex`: the frame's number within its format, from 1.
     pub index: u8,
+    /// `wWidth` in pixels.
     pub width: u16,
+    /// `wHeight` in pixels.
     pub height: u16,
+    /// `dwDefaultFrameInterval` in 100 ns units.
     pub default_interval: u32,
+    /// The supported frame intervals.
     pub intervals: FrameIntervals,
 }
 
@@ -136,19 +188,25 @@ impl Frame {
         fps
     }
 
+    /// The highest supported frame rate (see [`Frame::fps`]), or `None` if
+    /// the descriptor lists no usable interval.
     #[must_use]
     pub fn max_fps(&self) -> Option<f64> {
         self.fps().first().copied()
     }
 }
 
+/// A video streaming format and its frame sizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Format {
     /// The streaming interface it belongs to (bFormatIndex is only unique
     /// within one interface).
     pub interface: u8,
+    /// `bFormatIndex`: the format's number within its interface, from 1.
     pub index: u8,
+    /// The encoding.
     pub kind: FormatKind,
+    /// The frame descriptors that follow the format, in descriptor order.
     pub frames: Vec<Frame>,
 }
 
@@ -159,9 +217,16 @@ pub struct Topology {
     pub control_interface: u8,
     /// bcdUVC, e.g. 0x0100 or 0x0110.
     pub uvc_version: u16,
+    /// The camera terminal, if the function has one. Without it no camera
+    /// terminal control is supported.
     pub camera_terminal: Option<CameraTerminal>,
+    /// Processing units in descriptor order. Processing unit controls are
+    /// addressed to the first; without one none is supported.
     pub processing_units: Vec<ProcessingUnit>,
+    /// Vendor extension units in descriptor order.
     pub extension_units: Vec<ExtensionUnit>,
+    /// Streaming formats from every streaming interface the video control
+    /// header lists, in descriptor order.
     pub formats: Vec<Format>,
 }
 

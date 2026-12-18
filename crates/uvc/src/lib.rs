@@ -4,10 +4,16 @@
 //! descriptor into a [`Topology`], then drive controls through a
 //! [`Transport`] implementation with [`Camera`].
 
+#![warn(missing_docs)]
+
 mod camera;
 mod control;
 mod descriptor;
 mod transport;
+#[expect(
+    missing_docs,
+    reason = "value.rs is documented by a parallel change; remove this once it lands"
+)]
 mod value;
 
 pub use camera::{Camera, CameraError, ControlInfo, ControlRange};
