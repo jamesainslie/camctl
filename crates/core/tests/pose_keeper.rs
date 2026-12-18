@@ -894,7 +894,7 @@ fn a_failed_aim_is_read_back_at_once_so_the_rig_follows_the_camera() {
     let _ = move_to(&mut k, 40.0, 10.0, t1);
     assert_eq!(pan_tilt(&k), (40.0, 10.0));
     // No settling wait: the camera did not move.
-    let fx = k.write_failed(Control::PanTiltAbsolute);
+    let fx = k.write_failed(Control::PanTiltAbsolute, true);
     assert_eq!(fx.reads, vec![Control::PanTiltAbsolute]);
     assert_eq!(fx.writes, vec![]);
     let fx = k.read(Control::PanTiltAbsolute, &pan_tilt_read(-12.0, 4.0), false);
@@ -911,7 +911,7 @@ fn a_failed_zoom_is_read_back_and_the_same_unit_goes_out_again() {
         zoom: Some(60.0),
     };
     assert_eq!(k.send(to_60, t0).writes, vec![zoom(60)]);
-    let fx = k.write_failed(Control::ZoomAbsolute);
+    let fx = k.write_failed(Control::ZoomAbsolute, true);
     assert_eq!(fx.reads, vec![Control::ZoomAbsolute]);
     // Without the failure, 60 would count as sent already.
     assert_eq!(k.send(to_60, t0).writes, vec![zoom(60)]);
@@ -922,17 +922,60 @@ fn a_failed_write_reads_back_only_what_the_camera_can_do_on_a_working_link() {
     let t0 = Instant::now();
     let mut k = PoseKeeper::new(Sleep::Awake, t0);
     let _ = k.controls_ready(zoom_only(), true, t0);
-    assert_eq!(k.write_failed(Control::PanTiltAbsolute), Effects::default());
     assert_eq!(
-        k.write_failed(Control::ZoomAbsolute).reads,
+        k.write_failed(Control::PanTiltAbsolute, true),
+        Effects::default()
+    );
+    assert_eq!(
+        k.write_failed(Control::ZoomAbsolute, true).reads,
         vec![Control::ZoomAbsolute]
     );
     // Other controls are not the keeper's.
-    assert_eq!(k.write_failed(Control::Brightness), Effects::default());
+    assert_eq!(
+        k.write_failed(Control::Brightness, true),
+        Effects::default()
+    );
     // Nothing is read without a link, or once shut down.
     k.link_lost();
-    assert_eq!(k.write_failed(Control::ZoomAbsolute), Effects::default());
+    assert_eq!(
+        k.write_failed(Control::ZoomAbsolute, true),
+        Effects::default()
+    );
     let mut k = streaming(t0);
     let _ = k.shut_down();
-    assert_eq!(k.write_failed(Control::PanTiltAbsolute), Effects::default());
+    assert_eq!(
+        k.write_failed(Control::PanTiltAbsolute, true),
+        Effects::default()
+    );
+}
+
+#[test]
+fn a_failed_write_not_read_back_leaves_an_earlier_read_untrusted() {
+    let t0 = Instant::now();
+    let mut k = streaming(t0);
+    // A sync read goes out, then a write the camera refuses.
+    let t1 = t0 + Duration::from_secs(10);
+    assert_eq!(
+        k.sync_due(t1, true, false).reads,
+        vec![Control::PanTiltAbsolute, Control::ZoomAbsolute]
+    );
+    let _ = move_to(&mut k, 40.0, 10.0, t1);
+    // Not read back (the stream is not live, or the camera never answered).
+    let fx = k.write_failed(Control::PanTiltAbsolute, false);
+    assert_eq!(fx, Effects::default());
+    // The sync read was asked before the write, so it is still stale.
+    let fx = k.read(Control::PanTiltAbsolute, &pan_tilt_read(-12.0, 4.0), false);
+    assert_eq!(fx.adopted, None);
+    assert_eq!(pan_tilt(&k), (40.0, 10.0));
+    // A failed zoom still counts as unsent, read back or not.
+    let to_60 = Targets {
+        pan_tilt: None,
+        zoom: Some(60.0),
+    };
+    assert_eq!(k.send(to_60, t1).writes, vec![zoom(60)]);
+    assert_eq!(
+        k.write_failed(Control::ZoomAbsolute, false),
+        Effects::default()
+    );
+    assert_eq!(k.send(to_60, t1).writes, vec![zoom(60)]);
 }
