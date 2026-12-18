@@ -46,8 +46,8 @@ use dispatch2::{
     DispatchObject, DispatchQueue, DispatchQueueAttr, DispatchRetained, dispatch_get_specific,
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
     AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDevicePosition,
@@ -350,39 +350,40 @@ pub fn device_notifications() -> (&'static NSString, &'static NSString) {
 
 /// The unique ID of the camera a device notification is about, given the
 /// notification's object. `None` for anything that is not a camera.
+///
+/// The objects AVFoundation hands out are private classes
+/// (`AVCaptureHALDevice`, `AVCaptureDALDevice`) that only claim to be
+/// `AVCaptureDevice`s, by overriding `isKindOfClass:`; they do not inherit
+/// from it. And `downcast_ref` cannot ask them: in debug builds objc2
+/// checks a message's type encoding before sending it, cannot parse their
+/// `isKindOfClass:` (`b@:#`), and panics, which aborted camctl on unplug.
+/// So a camera is anything whose class has a `uniqueID` that returns an
+/// object, looked up in the runtime without sending a message, and whose
+/// answer is a string.
 #[must_use]
 pub fn unique_id_of(object: &AnyObject) -> Option<String> {
-    if !is_kind_of(object, AVCaptureDevice::class()) {
+    let returns_object = object
+        .class()
+        .instance_method(sel!(uniqueID))
+        .is_some_and(|method| method.return_type().to_bytes() == b"@");
+    if !returns_object {
         return None;
     }
-    // SAFETY: `object` is an AVCaptureDevice or a subclass of one, so it
-    // may be used as one; the reference keeps its lifetime.
-    let device = unsafe { &*std::ptr::from_ref(object).cast::<AVCaptureDevice>() };
-    // SAFETY: a property read on a live device.
-    Some(unsafe { device.uniqueID() }.to_string())
-}
-
-/// Whether `object` is an instance of `class` or of a subclass, found by
-/// walking its class chain in the runtime rather than asking it with
-/// `isKindOfClass:` (as `downcast_ref` does). In debug builds objc2 checks
-/// a message's type encoding before sending it, and the device a
-/// disconnect notification carries, AVFoundation's private
-/// `AVCaptureHALDevice`, declares `isKindOfClass:` as `b@:#`, which that
-/// check cannot parse: it panicked, and the panic aborted camctl.
-fn is_kind_of(object: &AnyObject, class: &AnyClass) -> bool {
-    let mut current = Some(object.class());
-    while let Some(c) = current {
-        if c == class {
-            return true;
-        }
-        current = c.superclass();
-    }
-    false
+    // SAFETY: the class implements `uniqueID` with no arguments and an
+    // object return, as its runtime encoding was just checked to say; the
+    // object is retained, and nil is taken as no ID.
+    let id: Option<Retained<AnyObject>> = unsafe { msg_send![object, uniqueID] };
+    id?.downcast::<NSString>().ok().map(|id| id.to_string())
 }
 
 /// Every external and built-in video camera.
 #[must_use]
 pub fn devices() -> Vec<Device> {
+    discovered().iter().map(Device::from_av).collect()
+}
+
+/// Every external and built-in video camera, as AVFoundation's objects.
+fn discovered() -> Retained<NSArray<AVCaptureDevice>> {
     // SAFETY: AVFoundation constants, always present on macOS.
     let (external, built_in) = unsafe {
         (
@@ -401,8 +402,7 @@ pub fn devices() -> Vec<Device> {
         )
     };
     // SAFETY: a property read on a live discovery session.
-    let found = unsafe { discovery.devices() };
-    found.iter().map(Device::from_av).collect()
+    unsafe { discovery.devices() }
 }
 
 /// State shared between the capture queue and whoever consumes frames.
@@ -1344,16 +1344,59 @@ mod tests {
     }
 
     #[test]
-    fn kinds_are_found_up_the_class_chain() {
-        let s = objc2_foundation::NSMutableString::new();
-        assert!(is_kind_of(&s, NSString::class()));
-        assert!(is_kind_of(&s, NSObject::class()));
-        assert!(!is_kind_of(&s, NSNumber::class()));
+    fn what_is_not_a_camera_has_no_unique_id() {
+        assert_eq!(unique_id_of(&NSString::from_str("not a camera")), None);
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements and this class
+        // adds no ivars or Drop.
+        #[unsafe(super(NSObject))]
+        #[name = "CamctlTestNumberedThing"]
+        struct NumberedThing;
+
+        impl NumberedThing {
+            #[unsafe(method(uniqueID))]
+            fn unique_id(&self) -> i64 {
+                7
+            }
+        }
+    );
+
+    define_class!(
+        // SAFETY: as for NumberedThing.
+        #[unsafe(super(NSObject))]
+        #[name = "CamctlTestObjectThing"]
+        struct ObjectThing;
+
+        impl ObjectThing {
+            #[unsafe(method_id(uniqueID))]
+            fn unique_id(&self) -> Retained<NSObject> {
+                NSObject::new()
+            }
+        }
+    );
+
+    #[test]
+    fn a_unique_id_that_is_not_a_string_is_no_id() {
+        // SAFETY: plain init of NSObject subclasses with no ivars.
+        let numbered: Retained<NumberedThing> = unsafe { msg_send![NumberedThing::alloc(), init] };
+        assert_eq!(unique_id_of(&numbered), None);
+        // SAFETY: as above.
+        let object: Retained<ObjectThing> = unsafe { msg_send![ObjectThing::alloc(), init] };
+        assert_eq!(unique_id_of(&object), None);
     }
 
     #[test]
-    fn what_is_not_a_camera_has_no_unique_id() {
-        assert_eq!(unique_id_of(&NSString::from_str("not a camera")), None);
+    fn every_connected_camera_gives_its_unique_id() {
+        // The objects AVFoundation hands out (AVCaptureHALDevice and
+        // AVCaptureDALDevice) are not subclasses of AVCaptureDevice; they
+        // only say they are. Passes vacuously on a Mac with no camera.
+        for device in &discovered() {
+            // SAFETY: a property read on a live device.
+            let want = unsafe { device.uniqueID() }.to_string();
+            assert_eq!(unique_id_of(&device), Some(want), "{:?}", device.class());
+        }
     }
 
     const WAIT: Duration = Duration::from_secs(10);
