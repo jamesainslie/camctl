@@ -619,9 +619,11 @@ impl Preview {
         self.update_stick(window, cx);
     }
 
-    /// Show the keyboard shortcuts over the video.
-    pub fn show_shortcuts(&mut self, cx: &mut Context<Self>) {
+    /// Show the keyboard shortcuts over the video, and focus the preview
+    /// so its keys, Esc among them, reach it.
+    pub fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.shortcuts = true;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 

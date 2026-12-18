@@ -99,6 +99,26 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   the closing preview when you quit during a camera switch, and
   Reconnect Camera or choosing a camera while quitting no longer opens
   a new preview.
+- While camctl rebuilds a stream that stalled, the menu bar icon no
+  longer shows the camera as live and the window no longer shows the
+  last frozen frame, and hiding the window or locking the screen
+  meanwhile pauses the preview as it should.
+- A camera that never finishes opening no longer leaves the preview
+  saying it is starting forever: after 10 seconds it says the camera did
+  not open and suggests Reconnect Camera. The Camera menu no longer
+  checks a camera that failed to open, and a camera change that came
+  while it was opening is looked at again.
+- After you allow camera access, the preview says the camera is
+  starting instead of still asking for access.
+- A pan, tilt or zoom the camera refused before its first frame no
+  longer saves the pose the camera reports while still in its own
+  sleep, so the next launch does not point it at the floor. A write
+  that timed out is no longer followed by a read that would time out
+  too and drop the controls sooner.
+- Switching cameras or closing the preview no longer cuts short a move
+  just sent, such as Home's pan and zoom.
+- Choosing Keyboard Shortcuts in the menu bar menu focuses the preview,
+  so `Esc` closes the overlay.
 
 ## [0.1.3] - 2026-10-29
 
