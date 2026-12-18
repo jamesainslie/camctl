@@ -277,15 +277,17 @@ scripts/bundle.sh
 open dist/camctl.app
 ```
 
+`cargo xtask app` runs the script for a debug build. Add `--release` for a release build and `--run` to open the app once it is built.
+
 `scripts/bundle.sh [release|debug]` builds `camctl-app` with the given profile (default `release`), assembles `camctl.app` in `dist/`, writes its `Info.plist`, signs the bundle and verifies the signature. The bundle identifier is `us.ainslies.camctl`, and its version comes from the workspace `Cargo.toml`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CAMCTL_JOBS` | `3` | `cargo build -j` parallelism |
 | `CAMCTL_BUNDLE_DIR` | `dist` | Directory that receives `camctl.app` |
-| `CAMCTL_SIGN_IDENTITY` | `Apple Development` | `codesign` identity |
+| `CAMCTL_SIGN_IDENTITY` | `Apple Development`, or ad hoc when the keychain has no such certificate | `codesign` identity. `-` signs ad hoc without the warning |
 
-If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
+Without an Apple Development certificate in the keychain, as on a fresh machine, the script signs ad hoc and warns that macOS will ask for camera access again after every build. Set `CAMCTL_SIGN_IDENTITY=-` to choose ad hoc signing and silence the warning. If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
 
 The app must run as a bundle because macOS grants camera access per signed app bundle, and the request must come from an app whose `Info.plist` carries `NSCameraUsageDescription`, the text shown in the permission prompt. The bundle also sets `LSUIElement`, which keeps the app out of the Dock. macOS remembers the grant by the app's code signature. A stable identity such as an Apple Development certificate keeps the grant across rebuilds; an ad hoc signature changes with every build, so macOS would ask again each time.
 
@@ -414,10 +416,13 @@ runs the same tasks locally and in CI:
 | `cargo xtask ci` | `lint`, then `check`: every check CI runs |
 | `cargo xtask lint` | The checks that need no build: formatting, workspace rules, pinned tools, workflows, shell scripts and dependencies |
 | `cargo xtask check` | The checks that build, on macOS only: Clippy and rustdoc with warnings denied, the tests, and smoke tests of the CLI and the app bundle |
-| `cargo xtask install-hooks` | Point git at `.githooks`: a format check before each commit and `cargo xtask ci` before each push |
+| `cargo xtask install-hooks` | Point git at `.githooks`: a format check and a commit message check for each commit, and `cargo xtask pre-push` before each push |
+| `cargo xtask pre-push [REMOTE [URL]]` | The fast checks a push needs, from the ref updates on standard input: the matching lint steps, and Clippy when Rust inputs changed (the pre-push hook) |
+| `cargo xtask commit-msg FILE` | Fails unless the commit message has a Conventional Commits subject (the commit-msg hook) |
+| `cargo xtask app [--run] [--release]` | Build and sign `camctl.app` with `scripts/bundle.sh` (debug by default), and with `--run` open it |
 | `cargo xtask changelog-check` | Fails unless `CHANGELOG.md` changed against `origin/main` (CI runs it on PRs) |
 | `cargo xtask release` | Changelog-driven release preparation: derive the version, cut the changelog, set the version, commit |
-| `cargo xtask tag` | Tag `main` after a release PR merges |
+| `cargo xtask tag [--push]` | Tag `main` after a release PR merges: fetches, requires a clean HEAD equal to `origin/main`, and with `--push` pushes the tag |
 | `cargo xtask verify-tag TAG` | Fails unless the tag matches `Cargo.toml` and the changelog (the release workflow runs it) |
 | `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/` |
 | `cargo xtask homebrew --tap DIR [--sums FILE]` | Write the Homebrew cask and formula for the current version into a clone of yaklabco/homebrew-tap, from `dist/SHA256SUMS` by default |
@@ -444,7 +449,8 @@ The tests need no camera:
 - The `capture` tests cover the format policy, the frame hand-off, the
   camera choice and when the preview follows the connected cameras.
 - The `xtask` tests cover changelog parsing and consistency, the semver
-  rules, the workspace manifest rules and the tool pins.
+  rules, the workspace manifest rules, the tool pins, the commit message
+  rule, which checks a push needs, and when a release may be tagged.
 
 The `devices` example prints the camera permission state and each
 AVFoundation device with its formats as the format policy classifies them.
@@ -532,10 +538,29 @@ Dependabot proposes updates to them weekly, labelled `dependencies` and
 ### Contributing changes
 
 Run `cargo xtask install-hooks` once per clone. It sets `core.hooksPath` to
-`.githooks`, so git runs a format check before each commit and
-`cargo xtask ci` before each push. A repository hooksPath hides any global
-one, so each hook then runs the global hook of the same name, if you have
-one. `git config --local --unset core.hooksPath` undoes it.
+`.githooks`, so git runs:
+
+- `pre-commit`: `cargo fmt --all --check`. When it fails, run
+  `cargo fmt --all` and commit again.
+- `commit-msg`: `cargo xtask commit-msg`, which requires a Conventional
+  Commits subject, `type(scope)!: summary`, with the scope and `!`
+  optional and the type one of `feat`, `fix`, `docs`, `style`,
+  `refactor`, `perf`, `test`, `build`, `ci`, `chore` or `revert`. Merge,
+  revert, `fixup!`, `squash!` and `amend!` subjects pass as git writes
+  them.
+- `pre-push`: `cargo xtask pre-push`, the fast checks the pushed commits
+  need. Rust sources, `Cargo.*`, `rust-toolchain.toml`, `clippy.toml`,
+  `deny.toml`, rustfmt and cargo configuration, and `scripts/` bring in
+  rustfmt, the workspace rules and Clippy. The changelog brings in the
+  workspace rules, dependency files cargo-deny, scripts and hooks
+  shellcheck, workflows actionlint and zizmor, and `mise.toml` the tool
+  check. A docs-only push runs nothing, and a push whose changes cannot be
+  listed runs all of them. CI, and `cargo xtask ci`, still run every
+  check.
+
+A repository hooksPath hides any global one, so each hook then runs the
+global hook of the same name, if you have one.
+`git config --local --unset core.hooksPath` undoes it.
 
 Branch from `main`, keep commits in the Conventional Commits style, and add
 a line under `## [Unreleased]` in `CHANGELOG.md`. CI on the pull request

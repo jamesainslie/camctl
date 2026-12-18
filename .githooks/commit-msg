@@ -1,5 +1,7 @@
 #!/bin/sh
-# camctl adds no commit message check. This runs the global commit-msg
-# hook, which the repository's hooksPath would otherwise hide.
+# A Conventional Commits subject (cargo xtask commit-msg), then the global
+# commit-msg hook, which the repository's hooksPath would otherwise hide.
+# Installed by `cargo xtask install-hooks`.
 set -eu
+cargo xtask commit-msg "$1"
 exec "$(dirname "$0")/run-global" commit-msg "$@"

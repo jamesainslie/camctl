@@ -51,8 +51,10 @@ flowchart LR
    - updates `Cargo.lock`,
    - and commits `chore(release): vX.Y.Z`.
 3. Push the branch, open a PR, and let CI pass. Merge it.
-4. On `main`, pull, then run `cargo xtask tag` (an annotated `vX.Y.Z` tag
-   on HEAD) and push the tag: `git push origin vX.Y.Z`.
+4. On `main`, pull, then run `cargo xtask tag --push`. It fetches
+   `origin/main`, refuses unless the tree is clean and HEAD is exactly
+   `origin/main`, makes an annotated `vX.Y.Z` tag on HEAD and pushes it.
+   Without `--push` it only tags, and `git push origin vX.Y.Z` publishes.
 5. The `release` workflow builds from the tagged sources alone. It
    restores no Cargo build cache and no mise tool cache, so a cache
    poisoned by another run cannot reach a release. It:
