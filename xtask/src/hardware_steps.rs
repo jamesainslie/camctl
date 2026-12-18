@@ -286,11 +286,26 @@ pub const STEPS: &[Step] = &[
         ],
     },
     Step {
+        id: "sleep-cli",
+        group: "sleep",
+        title: "camctl sleep, then camctl wake",
+        covers: &["cli 5"],
+        setup: Some(
+            "Show the preview, aim the camera away from centre, and wait 3 s so camctl.app saves the pose. Then quit camctl.app, so only camctl aims the camera.",
+        ),
+        action: "Run `camctl sleep` and wait until the lens faces down and the camera falls into its own sleep. Open Photo Booth so the camera wakes, then run `camctl wake` and wait for the camera to stop. Leave Photo Booth open.",
+        expect: "`camctl wake` turns the camera back to the pose camctl.app saved. A Tiny 2 Lite in its own sleep ignores it until Photo Booth opens the video.",
+        judge: Judge::Evidence,
+        probes: &[Probe::PoseKept],
+    },
+    Step {
         id: "sleep-mac",
         group: "sleep",
         title: "The Mac sleeps and wakes",
         covers: &["app-preview 4"],
-        setup: Some("Show the preview, aim the camera away from centre, and wait 3 s."),
+        setup: Some(
+            "Quit Photo Booth if it is open, launch camctl.app, show the preview, aim the camera away from centre, and wait 3 s.",
+        ),
         action: "Put the Mac to sleep (Apple menu, Sleep), wait 15 s, wake it and log in, then wait for the picture.",
         expect: "After the Mac wakes, the camera comes back to its pose, and the lens parks and unparks as it did before PoseKeeper.",
         probes: &[Probe::Log("the Mac woke"), Probe::PoseKept],

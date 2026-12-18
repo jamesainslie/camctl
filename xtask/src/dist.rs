@@ -191,6 +191,12 @@ fn bundled_app(dir: Option<String>) -> PathBuf {
     Path::new(&dir).join("camctl.app")
 }
 
+/// Where `cargo xtask app` puts camctl.app, as [`bundled_app`] finds it
+/// from `CAMCTL_BUNDLE_DIR`.
+pub fn bundle() -> PathBuf {
+    bundled_app(std::env::var("CAMCTL_BUNDLE_DIR").ok())
+}
+
 /// Build and sign camctl.app with `scripts/bundle.sh`, as a debug build
 /// unless `release`, and with `open`, launch it. Without a signing
 /// certificate the script signs a debug build ad hoc and says so, and a
@@ -198,7 +204,7 @@ fn bundled_app(dir: Option<String>) -> PathBuf {
 pub fn app(open: bool, release: bool) -> Result<()> {
     run(&script("bundle.sh")?, &[bundle_profile(release)])?;
     if open {
-        let app = bundled_app(std::env::var("CAMCTL_BUNDLE_DIR").ok());
+        let app = bundle();
         run("open", &[utf8(&app)?])?;
     }
     Ok(())

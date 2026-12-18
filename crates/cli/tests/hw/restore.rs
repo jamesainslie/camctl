@@ -143,8 +143,10 @@ pub fn pose_off(
 
 /// Whether `key` is held by an automatic mode that is on in `now`: focus
 /// by auto focus, white balance by its auto switches, hue by auto hue,
-/// exposure time by the auto and aperture-priority modes and iris by the
-/// auto and shutter-priority modes.
+/// exposure time by the auto and aperture-priority modes, iris by the
+/// auto and shutter-priority modes, and gain by every mode but manual (a
+/// Tiny 2 Lite's auto exposure moves it from moment to moment, so a
+/// restore can never make it read as before).
 pub fn held(key: &str, now: &[(String, String)]) -> bool {
     let value = |owner: &str| {
         now.iter()
@@ -160,6 +162,7 @@ pub fn held(key: &str, now: &[(String, String)]) -> bool {
         "hue" => on("hue-auto"),
         "exposure" => mode(&["auto", "aperture"]),
         "iris" => mode(&["auto", "shutter"]),
+        "gain" => mode(&["auto", "aperture", "shutter"]),
         _ => false,
     }
 }
@@ -259,13 +262,19 @@ mod tests {
         ]);
         assert_eq!(
             plan(&before, &now, Stage::Manual),
-            pairs(&[("iris", "200"), ("gain", "5")])
+            pairs(&[("iris", "200")])
         );
         let now = pairs(&[("focus-auto", "off"), ("exposure-mode", "shutter")]);
         assert!(!held("focus", &now));
         assert!(!held("exposure", &now));
         assert!(held("iris", &now));
-        assert!(!held("gain", &now));
+        // A Tiny 2 Lite's auto exposure moves the gain from moment to
+        // moment, so in every automatic mode it is the camera's.
+        assert!(held("gain", &now));
+        for mode in ["auto", "aperture"] {
+            assert!(held("gain", &pairs(&[("exposure-mode", mode)])), "{mode}");
+        }
+        assert!(!held("gain", &pairs(&[("exposure-mode", "manual")])));
         // An owner the camera lacks holds nothing.
         assert!(!held("hue", &[]));
     }

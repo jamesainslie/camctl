@@ -210,6 +210,8 @@ pub trait Evidence {
     fn pose(&mut self) -> Result<Pose>;
     /// camctl.app's process, if it runs.
     fn app_pid(&mut self) -> Result<Option<u32>>;
+    /// The executable process `pid` runs, if it still runs.
+    fn executable(&mut self, pid: u32) -> Result<Option<PathBuf>>;
     /// The process's idle wakeup count, sampled every
     /// [`WAKEUP_EVERY_SECS`], [`WAKEUP_SAMPLES`] times.
     fn wakeups(&mut self, pid: u32) -> Result<Vec<u64>>;
@@ -672,9 +674,11 @@ pub fn run_app<'a>(
     outcomes
 }
 
-/// Tell the tester what the app checks need, and whether camctl.app
-/// runs. Returns whether to go on.
-pub fn intro(console: &mut dyn Console, evidence: &mut dyn Evidence) -> bool {
+/// Tell the tester what the app checks need, whether camctl.app runs,
+/// and whether it is a build of this checkout: one whose executable lies
+/// under a path in `ours` (the workspace, and the bundle `cargo xtask
+/// app` makes). Returns whether to go on.
+pub fn intro(console: &mut dyn Console, evidence: &mut dyn Evidence, ours: &[PathBuf]) -> bool {
     console.say(
         "\nApp checks (tier 2). Each step says what to do and what to expect. camctl\n\
          reads the app's log (~/Library/Logs/camctl/camctl.log), the camera's position\n\
@@ -684,7 +688,21 @@ pub fn intro(console: &mut dyn Console, evidence: &mut dyn Evidence) -> bool {
          group can be skipped as a whole. Camera permission is reset last.",
     );
     match evidence.app_pid() {
-        Ok(Some(pid)) => console.say(&format!("camctl.app is running (pid {pid}).")),
+        Ok(Some(pid)) => {
+            console.say(&format!("camctl.app is running (pid {pid})."));
+            // An older install answers the steps with an older app's log.
+            if let Ok(Some(exe)) = evidence.executable(pid)
+                && !ours.iter().any(|dir| exe.starts_with(dir))
+            {
+                console.say(&format!(
+                    "It runs {}, which is not a build of this checkout, so the\n\
+                     steps would test another version. Quit it and run\n\
+                     `cargo xtask app --run`; the installed app is only for the\n\
+                     signed group.",
+                    exe.display()
+                ));
+            }
+        }
         _ => console.say(
             "camctl.app is not running. Open the installed app, or build and open one\n\
              with `cargo xtask app --run`, and show its preview.",
@@ -803,7 +821,9 @@ pub fn run(only: Option<Tier>, report_path: Option<PathBuf>) -> Result<()> {
         AppTier::NotRun("stopped with Ctrl-C during the CLI checks".to_owned())
     } else {
         let mut evidence = System::new(camctl, selector)?;
-        if intro(&mut console, &mut evidence) {
+        let root = crate::root();
+        let ours = [root.clone(), root.join(crate::dist::bundle())];
+        if intro(&mut console, &mut evidence, &ours) {
             AppTier::Ran(run_app(
                 hardware_steps::GROUPS,
                 hardware_steps::STEPS,
@@ -1099,6 +1119,16 @@ impl Evidence for System {
             }
         }
         Ok(None)
+    }
+
+    fn executable(&mut self, pid: u32) -> Result<Option<PathBuf>> {
+        // macOS's ps gives the full path as the command name.
+        let out = Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .context("could not run ps")?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((out.status.success() && !path.is_empty()).then(|| PathBuf::from(path)))
     }
 
     fn wakeups(&mut self, pid: u32) -> Result<Vec<u64>> {

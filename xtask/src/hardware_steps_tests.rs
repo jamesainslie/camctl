@@ -4,7 +4,9 @@ use super::*;
 use crate::hardware::Probe;
 
 /// Every app item of the hardware check list, by section and number.
-/// `docs 1` is a CLI check (tier 1), so it is not here.
+/// `docs 1` is a CLI check (tier 1), so it is not here. `cli 5` (sleep
+/// then wake) is the one CLI item here: a Tiny 2 Lite in its own sleep
+/// ignores camctl until an app opens its video, which needs a tester.
 const APP_ITEMS: &[(&str, usize)] = &[
     ("app-preview", 8),
     ("ux", 7),
@@ -21,7 +23,7 @@ fn every_app_item_of_the_check_list_is_covered() {
         .iter()
         .flat_map(|&(section, n)| (1..=n).map(move |i| format!("{section} {i}")))
         .collect();
-    want.extend(["docs 2".to_owned(), "docs 3".to_owned()]);
+    want.extend(["docs 2", "docs 3", "cli 5"].map(str::to_owned));
     let got: BTreeSet<String> = STEPS
         .iter()
         .flat_map(|s| s.covers.iter().map(|&c| c.to_owned()))

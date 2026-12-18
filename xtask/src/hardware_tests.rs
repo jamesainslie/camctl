@@ -42,6 +42,8 @@ struct Fake {
     logs: VecDeque<Vec<&'static str>>,
     poses: VecDeque<Pose>,
     pid: Option<u32>,
+    /// The executable `pid` runs.
+    path: Option<PathBuf>,
     wakeups: Vec<u64>,
     broken_log: bool,
     /// The Mac is under load, as a busy developer machine is.
@@ -70,6 +72,10 @@ impl Evidence for Fake {
 
     fn app_pid(&mut self) -> Result<Option<u32>> {
         Ok(self.pid)
+    }
+
+    fn executable(&mut self, _pid: u32) -> Result<Option<PathBuf>> {
+        Ok(self.path.clone())
     }
 
     fn wakeups(&mut self, _pid: u32) -> Result<Vec<u64>> {
@@ -503,9 +509,10 @@ fn the_app_running_or_not() {
 
 #[test]
 fn the_intro_says_whether_the_app_runs() {
+    let ours = [PathBuf::from("/w")];
     let mut fake = Fake::default();
     let mut console = Script::new(&[""]);
-    assert!(intro(&mut console, &mut fake));
+    assert!(intro(&mut console, &mut fake, &ours));
     assert!(
         console.said.contains("cargo xtask app --run"),
         "{}",
@@ -513,11 +520,50 @@ fn the_intro_says_whether_the_app_runs() {
     );
     let mut fake = Fake {
         pid: Some(5),
+        path: Some(PathBuf::from("/w/dist/camctl.app/Contents/MacOS/camctl")),
         ..Fake::default()
     };
     let mut console = Script::new(&["q"]);
-    assert!(!intro(&mut console, &mut fake));
+    assert!(!intro(&mut console, &mut fake, &ours));
     assert!(console.said.contains("pid 5"), "{}", console.said);
+    assert!(!console.said.contains("not a build"), "{}", console.said);
+}
+
+#[test]
+fn the_intro_warns_when_the_app_is_not_this_checkouts_build() {
+    let ours = [PathBuf::from("/w"), PathBuf::from("/b/camctl.app")];
+    let installed = "/Applications/camctl.app/Contents/MacOS/camctl";
+    let mut fake = Fake {
+        pid: Some(5),
+        path: Some(PathBuf::from(installed)),
+        ..Fake::default()
+    };
+    let mut console = Script::new(&[""]);
+    assert!(intro(&mut console, &mut fake, &ours));
+    for words in [
+        installed,
+        "not a build of this checkout",
+        "cargo xtask app --run",
+    ] {
+        assert!(console.said.contains(words), "{words}: {}", console.said);
+    }
+    // A bundle built elsewhere with CAMCTL_BUNDLE_DIR is this checkout's.
+    let mut fake = Fake {
+        pid: Some(5),
+        path: Some(PathBuf::from("/b/camctl.app/Contents/MacOS/camctl")),
+        ..Fake::default()
+    };
+    let mut console = Script::new(&[""]);
+    assert!(intro(&mut console, &mut fake, &ours));
+    assert!(!console.said.contains("not a build"), "{}", console.said);
+    // When ps cannot say, the intro says nothing about it.
+    let mut fake = Fake {
+        pid: Some(5),
+        ..Fake::default()
+    };
+    let mut console = Script::new(&[""]);
+    assert!(intro(&mut console, &mut fake, &ours));
+    assert!(!console.said.contains("not a build"), "{}", console.said);
 }
 
 #[test]

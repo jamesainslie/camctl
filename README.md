@@ -613,7 +613,10 @@ Before running it:
   make the choice ambiguous. Set `CAMCTL_HW_CAMERA` to a `-c` selector to
   check another; it is read by camctl's rules, so a selector that matches
   several cameras is refused.
-- Install camctl.app, or build and open one with `cargo xtask app --run`.
+- Build and open this checkout's camctl.app with `cargo xtask app --run`.
+  The app tier warns when the running camctl.app is another build, such
+  as an older one in /Applications, because its log would answer for a
+  different version. Only the signed group needs the installed app.
 - Show the preview. A sleeping Tiny 2 Lite ignores pan and tilt until an
   app opens its video, so the movement checks need the preview open. The
   app reads the camera only while idle, so it does not fight the CLI.
@@ -642,7 +645,9 @@ It runs two tiers, then writes the report:
    `p` pass, `f` fail, `s` skip or `q` quit. Steps that need the same
    setup run together (unplugging the camera, a second camera, VoiceOver,
    an installed signed build), you can skip a whole group, and resetting
-   the camera permission comes last.
+   the camera permission comes last. `camctl sleep` and `camctl wake` are
+   checked here rather than in the CLI tier: a Tiny 2 Lite in its own
+   sleep ignores camctl until an app opens its video.
 
 `--only cli` or `--only app` runs one tier. Without a terminal on
 standard input, only the CLI tier runs. The report goes to

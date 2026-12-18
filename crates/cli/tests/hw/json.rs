@@ -1,7 +1,6 @@
 //! camctl's output, parsed and checked against the shapes `camctl --help`
 //! documents. Every parser fails with a message that quotes what it got.
 
-use camctl_core::identity::UsbIdentity;
 use serde_json::{Map, Value};
 
 /// One camera from `camctl --json list`.
@@ -20,15 +19,6 @@ pub struct Listed {
 }
 
 impl Listed {
-    /// Its USB identity, as camctl matches saved poses by it.
-    pub fn identity(&self) -> UsbIdentity {
-        UsbIdentity {
-            location: self.location,
-            vendor_id: self.vendor_id,
-            product_id: self.product_id,
-        }
-    }
-
     /// `VID:PID` as `-c` takes it.
     pub fn ids(&self) -> String {
         format!("{:04x}:{:04x}", self.vendor_id, self.product_id)
