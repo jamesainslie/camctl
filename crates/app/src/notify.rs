@@ -54,7 +54,16 @@ define_class!(
             // The event is dropped and the relay keeps working.
             let handler = &self.ivars().handler;
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(note))) {
-                dropped(&panic_text(payload.as_ref()));
+                // Recording the drop could panic in turn, and so could a
+                // payload's Drop; neither may unwind into AppKit, so the
+                // payloads are leaked rather than dropped.
+                let noted = catch_unwind(AssertUnwindSafe(|| {
+                    dropped(&panic_text(payload.as_ref()));
+                }));
+                std::mem::forget(payload);
+                if let Err(second) = noted {
+                    std::mem::forget(second);
+                }
             }
         }
     }
