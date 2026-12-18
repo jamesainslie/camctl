@@ -91,6 +91,17 @@ impl CameraInfo {
         }
     }
 
+    /// The camera's active configuration descriptor as raw bytes, class
+    /// descriptors included: what [`parse_configuration`] reads. Opens the
+    /// device to read it. Blocking.
+    pub fn configuration_descriptor(&self) -> Result<Vec<u8>, UsbError> {
+        let device = self.info.open().wait().map_err(UsbError::Open)?;
+        let config = device
+            .active_configuration()
+            .map_err(UsbError::Configuration)?;
+        Ok(config.as_bytes().to_vec())
+    }
+
     /// Open the camera and parse its configuration descriptor. Blocking;
     /// call it off the UI thread.
     pub fn open(&self) -> Result<Camera<UsbTransport>, UsbError> {
