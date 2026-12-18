@@ -9,8 +9,40 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `camctl --json` prints JSON from `list`, `controls`, `formats`, `get`
+  and `point`, in shapes `camctl --help` documents.
+- `camctl point` with no arguments prints where the camera points, in
+  degrees right and up, and its zoom.
+- `camctl set zoom --by 10` and `camctl point --by 5 0` change by an
+  amount, stopping at the ends of the camera's range.
+- `camctl set zoom-move 1,3 --for 500ms` moves for that long and then
+  sends the stop itself, also when interrupted with Ctrl-C.
+- `-c` also picks a camera by part of its name, by `VID:PID` or by USB
+  location.
+- `camctl completions <shell>`, and the Homebrew formula installs bash,
+  zsh and fish completions.
+- `camctl dump-descriptor` writes the camera's raw USB configuration
+  descriptor, for test fixtures.
+
 ### Changed
 
+- `camctl set` refuses a value outside the camera's range and names the
+  range, and when the camera refuses a write it says which automatic
+  control holds it and how to release it, such as
+  `camctl set focus-auto off`.
+- `camctl set zoom +10` is refused with a hint to use `--by`, instead of
+  setting 10.
+- `camctl wake` returns the camera to the pan, tilt and zoom camctl.app
+  saved for it, instead of to centre.
+- `camctl` exits with distinct, documented codes: 2 for usage, 3 for no
+  matching camera, 4 for an unsupported control or a rejected value, 5
+  for a device or USB failure. `camctl list` with no cameras prints
+  nothing and exits 0.
+- `--help` lists every control key and says which commands use the
+  camera's own pan sign (`get` and `set pan-tilt`) and which use right
+  and up (`point`).
 - The preview is mirrored, as a mirror or a video call shows you, so
   raising your right hand raises the hand on the right of the picture.
   Keys, the pad, drags and clicks follow the mirrored picture: pressing
