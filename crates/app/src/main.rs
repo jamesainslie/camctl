@@ -167,6 +167,14 @@ fn adopt_preview(handle: AnyWindowHandle, preview: Entity<Preview>, cx: &mut App
             PreviewEvent::Live(live) => status.set_live(*live),
             PreviewEvent::Asleep(asleep) => status.set_asleep(*asleep),
             PreviewEvent::Camera(id) => status.set_camera(Some(id)),
+            PreviewEvent::OpenFailed { follow } => {
+                status.set_camera(None);
+                // A follow kept the preview while its camera was opening;
+                // without a camera now, it may need reopening.
+                if *follow {
+                    devices_changed(DEVICES_SETTLE, cx);
+                }
+            }
         }
     });
     let camera = preview.read(cx).camera_id().map(str::to_owned);
@@ -400,15 +408,20 @@ fn follow_cameras(cameras: &[Camera], cx: &mut App) {
         healthy: shown.camera_id().is_some(),
         reconnected: target.as_ref().is_some_and(|t| connected.contains(t)),
     };
-    if camctl_core::selection::follow(&ids, prefs::camera().as_deref(), showing) == Follow::Reopen {
-        events::record(&format!(
-            "cameras changed ({} connected); reopening the preview",
-            ids.len()
-        ));
-        // Not brought forward: the camera follows the window, so a hidden
-        // preview stays hidden and the camera stays off.
-        reopen_preview(handle, preview, false, cx);
+    let follow = camctl_core::selection::follow(&ids, prefs::camera().as_deref(), showing);
+    if follow == Follow::Stay {
+        // Kept as healthy while its camera may still be opening: should
+        // the open fail, the preview asks for another look.
+        preview.update(cx, |preview, _| preview.follow_if_open_fails());
+        return;
     }
+    events::record(&format!(
+        "cameras changed ({} connected); reopening the preview",
+        ids.len()
+    ));
+    // Not brought forward: the camera follows the window, so a hidden
+    // preview stays hidden and the camera stays off.
+    reopen_preview(handle, preview, false, cx);
 }
 
 /// The camera the preview is for, if any.
@@ -535,8 +548,11 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
             if cx.global::<Shell>().phase.is_busy() {
                 return;
             }
-            if let Some((_, preview)) = cx.global::<Shell>().preview.clone() {
-                preview.update(cx, Preview::show_shortcuts);
+            // Focus the preview too, so Esc closes the overlay.
+            if let Some((handle, preview)) = cx.global::<Shell>().preview.clone() {
+                let _ = handle.update(cx, |_, window, cx| {
+                    preview.update(cx, |preview, cx| preview.show_shortcuts(window, cx));
+                });
             }
         }
         StatusEvent::Quit => quit(cx),

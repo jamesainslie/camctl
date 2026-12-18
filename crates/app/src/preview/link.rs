@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use camctl_core::health::{ControlHealth, Verdict, reconnect_delay};
 use camctl_core::identity::UsbIdentity;
 use camctl_core::motion::Speeds;
-use camctl_core::pose_keeper::Link;
+use camctl_core::pose_keeper::{Effects, Link};
 use camctl_core::probe::{ProbeError, Probed, Retry, probe};
 use camctl_core::{ControlQueue, QueueEvent, ReadOutcome, WriteOutcome, quirks};
 use camctl_usb::{UsbError, UsbTransport};
-use camctl_uvc::{CameraError, Control};
+use camctl_uvc::{CameraError, Control, TransportError};
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use gpui_kit::{Context, Task, Window};
@@ -145,8 +145,12 @@ impl Attempts {
 pub(super) enum Assessment {
     /// The transfer worked.
     Working,
-    /// A write failed, but the link may still work.
-    WriteFailed(Control),
+    /// A write failed, but the link may still work. `answered` when the
+    /// camera refused it (a stall) or it never left (a value that does
+    /// not encode, a control the camera lacks): the camera did not move,
+    /// and a read would get through. Not after a timeout or a failure in
+    /// transit, where a read would most likely fail the same way.
+    WriteFailed { control: Control, answered: bool },
     /// A read failed, but the link may still work.
     ReadFailed,
     /// The link is dead: drop it and open the camera again.
@@ -156,15 +160,46 @@ pub(super) enum Assessment {
 /// Note one control result in `health` and say what it means.
 pub(super) fn assess(health: &mut ControlHealth, event: &QueueEvent) -> Assessment {
     let (verdict, failed, wrote) = match event {
-        QueueEvent::Wrote(w) => (health.record(&w.result), w.result.is_err(), Some(w.control)),
+        QueueEvent::Wrote(w) => (
+            health.record(&w.result),
+            w.result.is_err(),
+            Some((w.control, w.result.as_ref().err().is_some_and(answered))),
+        ),
         QueueEvent::Read(r) => (health.record(&r.result), r.result.is_err(), None),
     };
     match (failed, verdict, wrote) {
         (false, _, _) => Assessment::Working,
         (true, Verdict::Reconnect, _) => Assessment::Reconnect,
-        (true, Verdict::Fine, Some(control)) => Assessment::WriteFailed(control),
+        (true, Verdict::Fine, Some((control, answered))) => {
+            Assessment::WriteFailed { control, answered }
+        }
         (true, Verdict::Fine, None) => Assessment::ReadFailed,
     }
+}
+
+/// Whether a failed transfer left the camera where it was and the link
+/// able to carry a read: the camera refused it, or it was never sent.
+fn answered(error: &CameraError) -> bool {
+    match error {
+        CameraError::Request { source, .. } => matches!(source, TransportError::Stall),
+        CameraError::Unsupported(_) | CameraError::Value(_) => true,
+        // Whatever else may come is not known to have reached the camera.
+        _ => false,
+    }
+}
+
+/// What to carry out of [`PoseKeeper::write_failed`]'s effects for a
+/// write that failed: the read back only when the camera `answered` (see
+/// [`Assessment::WriteFailed`]) and the stream is `live`. Before its first
+/// frame a camera may still report the pose it slept in, which must not be
+/// adopted, let alone kept, as the sync reads are not either.
+///
+/// [`PoseKeeper::write_failed`]: camctl_core::pose_keeper::PoseKeeper::write_failed
+pub(super) fn read_back(mut fx: Effects, answered: bool, live: bool) -> Effects {
+    if !(answered && live) {
+        fx.reads.clear();
+    }
+    fx
 }
 
 /// Where the link is.
@@ -247,12 +282,24 @@ impl ControlLink {
         }
     }
 
-    /// Close the link for good: cancel a try under way, and tell a working
-    /// queue's worker to stop without waiting for it (it may be in the
-    /// middle of a transfer).
-    pub(super) fn close(&mut self) {
+    /// Put the link in `state`. A working queue it replaces is closed,
+    /// abandoning what it has queued (a link being replaced is presumed
+    /// dead), and never dropped, which would wait on the UI thread for a
+    /// transfer in flight.
+    fn replace(&mut self, state: LinkState) {
         if let Some(queue) = self.take_queue() {
             queue.close();
+        }
+        self.state = state;
+    }
+
+    /// Close the link for good: cancel a try under way, and let a working
+    /// queue's worker send the writes already asked for (a move the user
+    /// made, or the pose sent on sleep) and stop, without waiting for it
+    /// (it may be in the middle of a transfer).
+    pub(super) fn close(&mut self) {
+        if let Some(queue) = self.take_queue() {
+            queue.finish();
         }
         self.state = LinkState::Down;
     }
@@ -315,7 +362,9 @@ impl Preview {
             let opened = open_off_thread(identity).await;
             let _ = this.update(cx, |this, cx| this.controls_opened(opened, cx));
         });
-        self.link.state = LinkState::Connecting { _attempt: task };
+        // Nothing reaches here with the link up today; should anything,
+        // the old queue is closed rather than dropped on this thread.
+        self.link.replace(LinkState::Connecting { _attempt: task });
     }
 
     fn controls_opened(
@@ -350,7 +399,7 @@ impl Preview {
                 trace(&format!(
                     "giving up on USB control after {MAX_CONTROL_ATTEMPTS} tries"
                 ));
-                self.link.state = LinkState::GaveUp(error);
+                self.link.replace(LinkState::GaveUp(error));
                 cx.notify();
             }
             Next::Retry { attempt } => {
@@ -431,10 +480,13 @@ impl Preview {
             _ => None,
         };
         self.link.health = ControlHealth::default();
+        // A working queue is closed before the new one's generation is
+        // taken, so the new one's results count and the old one's do not.
+        self.link.replace(LinkState::Down);
         self.link.generation += 1;
         let generation = self.link.generation;
         let events = self.link.events.clone();
-        self.link.state = LinkState::Up(ControlQueue::spawn(camera, move |event| {
+        let queue = ControlQueue::spawn(camera, move |event| {
             if let QueueEvent::Wrote(w) = &event
                 && let Err(e) = &w.result
             {
@@ -446,7 +498,8 @@ impl Preview {
                 ));
             }
             let _ = events.unbounded_send((generation, event));
-        }));
+        });
+        self.link.state = LinkState::Up(queue);
         trace("controls ready");
         // The keeper's writes belong on the new link, so they go now.
         let _ = self.run_effects(fx, cx);
@@ -482,8 +535,8 @@ impl Preview {
                 self.lose_controls(LinkError::Lost(error), cx);
                 return;
             }
-            Assessment::WriteFailed(control) => {
-                let fx = self.keeper.write_failed(control);
+            Assessment::WriteFailed { control, answered } => {
+                let fx = read_back(self.keeper.write_failed(control), answered, self.is_live());
                 let _ = self.run_effects(fx, cx);
             }
             Assessment::ReadFailed => {}
@@ -506,16 +559,140 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use camctl_core::QueueEvent;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
     use camctl_core::health::{ControlHealth, reconnect_delay};
     use camctl_core::identity::UsbIdentity;
+    use camctl_core::pose::Pose;
+    use camctl_core::pose_keeper::Effects;
     use camctl_core::probe::ProbeError;
+    use camctl_core::{ControlQueue, QueueEvent};
     use camctl_core::{ReadOutcome, WriteOutcome};
-    use camctl_uvc::{CameraError, Control, RequestCode, TransportError, Value};
+    use camctl_uvc::{
+        Camera, CameraError, Control, Request, RequestCode, Transport, TransportError, Value,
+        ValueError, parse_configuration,
+    };
+    use futures::channel::mpsc::unbounded;
 
     use super::{
-        Assessment, Attempts, LinkError, LinkStatus, MAX_CONTROL_ATTEMPTS, Next, assess, hint,
+        Assessment, Attempts, ControlLink, LinkError, LinkState, LinkStatus, MAX_CONTROL_ATTEMPTS,
+        Next, assess, hint, read_back,
     };
+
+    const TINY2_LITE: &[u8] =
+        include_bytes!("../../../uvc/tests/fixtures/obsbot-tiny-2-lite-config.bin");
+
+    /// Records every transfer, then holds it until the test opens the
+    /// gate. The worker drops `alive` when it exits, which the test sees
+    /// as a disconnected channel.
+    struct Gated {
+        attempts: Arc<Mutex<Vec<&'static str>>>,
+        started: Mutex<mpsc::Sender<()>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        #[expect(dead_code, reason = "held for its drop")]
+        alive: mpsc::Sender<()>,
+    }
+
+    impl Gated {
+        fn hold(&self, kind: &'static str) -> Result<(), TransportError> {
+            self.attempts.lock().expect("attempts lock").push(kind);
+            let _ = self.started.lock().expect("started lock").send(());
+            self.gate
+                .lock()
+                .expect("gate lock")
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| TransportError::Timeout)
+        }
+    }
+
+    impl Transport for Gated {
+        fn control_in(&self, _req: &Request) -> Result<Vec<u8>, TransportError> {
+            self.hold("read")?;
+            Ok(vec![42, 0])
+        }
+        fn control_out(&self, _req: &Request, _data: &[u8]) -> Result<(), TransportError> {
+            self.hold("write")
+        }
+    }
+
+    /// A working link whose first zoom write is in flight, held at the
+    /// gate, with a gain write queued behind it.
+    struct Busy {
+        link: ControlLink,
+        attempts: Arc<Mutex<Vec<&'static str>>>,
+        open: mpsc::Sender<()>,
+        exited: mpsc::Receiver<()>,
+    }
+
+    fn busy() -> Busy {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel();
+        let (started_tx, started) = mpsc::channel();
+        let (alive, exited) = mpsc::channel();
+        let camera = Camera::new(
+            parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
+            Gated {
+                attempts: attempts.clone(),
+                started: Mutex::new(started_tx),
+                gate: Mutex::new(gate),
+                alive,
+            },
+        );
+        let (events, _) = unbounded();
+        let mut link = ControlLink::new(events);
+        link.state = LinkState::Up(ControlQueue::spawn(camera, |_| {}));
+        let queue = link.queue().expect("the link is up");
+        queue.set(Control::ZoomAbsolute, Value::Int(1));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        queue.set(Control::Gain, Value::Int(3));
+        Busy {
+            link,
+            attempts,
+            open,
+            exited,
+        }
+    }
+
+    #[test]
+    fn closing_a_working_link_delivers_its_writes_without_waiting() {
+        let mut b = busy();
+        b.link.close();
+        assert!(matches!(b.link.status(), LinkStatus::Down));
+        assert_eq!(
+            b.exited.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "close returns while the transfer is in flight"
+        );
+        b.open.send(()).unwrap();
+        b.open.send(()).unwrap();
+        assert_eq!(
+            b.exited.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(
+            *b.attempts.lock().unwrap(),
+            ["write", "write"],
+            "the queued write still goes out"
+        );
+    }
+
+    #[test]
+    fn replacing_a_working_link_abandons_it_without_waiting() {
+        let mut b = busy();
+        b.link.replace(LinkState::Down);
+        assert_eq!(
+            b.exited.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "replacing returns while the transfer is in flight"
+        );
+        b.open.send(()).unwrap();
+        assert_eq!(
+            b.exited.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(*b.attempts.lock().unwrap(), ["write"]);
+    }
 
     fn failed(source: TransportError) -> CameraError {
         CameraError::Request {
@@ -590,10 +767,53 @@ mod tests {
         let event = wrote(Control::ZoomAbsolute, Err(failed(TransportError::Stall)));
         assert_eq!(
             assess(&mut health, &event),
-            Assessment::WriteFailed(Control::ZoomAbsolute)
+            Assessment::WriteFailed {
+                control: Control::ZoomAbsolute,
+                answered: true
+            }
         );
         let event = read(Err(failed(TransportError::Stall)));
         assert_eq!(assess(&mut health, &event), Assessment::ReadFailed);
+    }
+
+    #[test]
+    fn only_a_write_the_camera_answered_or_never_got_is_read_back() {
+        let mut health = ControlHealth::default();
+        let mut answered =
+            |error| match assess(&mut health, &wrote(Control::ZoomAbsolute, Err(error))) {
+                Assessment::WriteFailed { answered, .. } => answered,
+                other => panic!("{other:?}"),
+            };
+        // The camera refused it, or it never left: the camera did not move.
+        assert!(answered(failed(TransportError::Stall)));
+        assert!(answered(CameraError::Value(ValueError::NotASwitch(2))));
+        assert!(answered(CameraError::Unsupported(Control::ZoomAbsolute)));
+        // Lost in transit: a read would most likely be lost too.
+        assert!(!answered(failed(TransportError::Timeout)));
+        assert!(!answered(failed(TransportError::Other("busy".into()))));
+    }
+
+    fn reading_back() -> Effects {
+        Effects {
+            reads: vec![Control::PanTiltAbsolute],
+            persist: Some(Pose {
+                pan: 1.0,
+                tilt: 2.0,
+                zoom: 3.0,
+            }),
+            ..Effects::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_read_back_only_from_a_live_camera_that_answered() {
+        assert_eq!(read_back(reading_back(), true, true), reading_back());
+        // Before its first frame a camera may report the pose it slept in.
+        let fx = read_back(reading_back(), true, false);
+        assert!(fx.reads.is_empty());
+        assert_eq!(fx.persist, reading_back().persist, "the rest stands");
+        // A read after a timeout costs another timeout.
+        assert!(read_back(reading_back(), false, true).reads.is_empty());
     }
 
     #[test]

@@ -53,7 +53,7 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 
 /// For the menu bar: frames started or stopped flowing, the camera went
 /// to sleep or woke, or the preview picked or opened a camera (by unique
-/// ID).
+/// ID), or could not open it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewEvent {
     /// Frames started (`true`) or stopped (`false`) flowing.
@@ -63,6 +63,15 @@ pub enum PreviewEvent {
     /// The preview picked the camera with this unique ID to show, and
     /// again once it opened.
     Camera(SharedString),
+    /// The camera did not open, or not in time: the preview no longer
+    /// has one ([`Preview::camera_id`] is `None`). `follow` when a follow
+    /// of the cameras kept the preview only because the open was under
+    /// way (see [`Preview::follow_if_open_fails`]), so they are to be
+    /// followed again.
+    OpenFailed {
+        /// Follow the cameras again.
+        follow: bool,
+    },
 }
 
 /// What the window shows instead of video, or that video flows.
@@ -76,6 +85,17 @@ enum Status {
     Paused(&'static str),
     Live,
     Failed(SharedString),
+}
+
+/// What to show once the user answered the camera access prompt:
+/// granted, the camera is on its way at once, while it is picked and
+/// opened.
+fn after_access(granted: bool) -> Status {
+    if granted {
+        Status::Starting
+    } else {
+        Status::Denied
+    }
 }
 
 /// Whether going from `from` to `to` starts (`Some(true)`) or stops
@@ -258,10 +278,9 @@ impl Preview {
         let task = cx.spawn(async move |this, cx| {
             if let Some(granted) = rx.next().await {
                 let _ = this.update(cx, |this, cx| {
+                    this.set_status(after_access(granted), cx);
                     if granted {
                         this.open_camera(cx);
-                    } else {
-                        this.set_status(Status::Denied, cx);
                     }
                     cx.notify();
                 });
@@ -320,6 +339,17 @@ impl Preview {
             return None;
         }
         self.target_id()
+    }
+
+    /// A follow of the cameras kept this preview: if that was only
+    /// because its camera is still opening ([`Preview::camera_id`] counts
+    /// it as working until the open fails or is given up), the open
+    /// failing sends [`PreviewEvent::OpenFailed`] with `follow`, so the
+    /// cameras are followed again now that the preview has none.
+    pub fn follow_if_open_fails(&mut self) {
+        if self.stream.is_opening() {
+            self.stream.follow_if_open_fails = true;
+        }
     }
 
     /// The unique ID of the camera this preview was opened for, whether
@@ -435,7 +465,9 @@ impl Preview {
         }
     }
 
-    /// Stop streaming: the camera light goes off and nothing runs.
+    /// Stop streaming: the camera light goes off and nothing runs. A
+    /// session being rebuilt or opened arrives stopped and stays so, and
+    /// the menu bar stops showing a stalled stream as live at once.
     fn pause(&mut self, why: &'static str, cx: &mut Context<Self>) {
         // Already stopped: keep the reason shown current (put to sleep
         // while hidden, say).
@@ -455,6 +487,15 @@ impl Preview {
     }
 
     fn resume(&mut self, cx: &mut Context<Self>) {
+        // A session on its way: it starts once it arrives.
+        if self.stream.unpause() {
+            if matches!(self.status, Status::Paused(_)) {
+                self.status = Status::Starting;
+            }
+            trace("resumed while the camera opens");
+            cx.notify();
+            return;
+        }
         if !self.stream.start() {
             return;
         }
@@ -487,12 +528,17 @@ impl Preview {
         }));
     }
 
+    /// Whether frames are flowing: streaming, and the first frame shown.
+    /// Before its first frame a camera may still report the pose it slept
+    /// in, so the camera is read back only while live.
+    fn is_live(&self) -> bool {
+        self.stream.is_running() && self.status == Status::Live
+    }
+
     /// One turn of the sync loop. Returns whether to keep going.
     fn sync_due(&mut self, cx: &mut Context<Self>) -> bool {
-        // Before its first frame a camera may still report the pose it
-        // slept in.
         let streaming = self.stream.is_running();
-        let live = streaming && self.status == Status::Live;
+        let live = self.is_live();
         let fx = self
             .keeper
             .sync_due(Instant::now(), live, self.input.ticking);
@@ -513,7 +559,13 @@ impl Preview {
 
 #[cfg(test)]
 mod status_tests {
-    use super::{Status, live_change};
+    use super::{Status, after_access, live_change};
+
+    #[test]
+    fn granted_access_shows_the_camera_starting_at_once() {
+        assert_eq!(after_access(true), Status::Starting);
+        assert_eq!(after_access(false), Status::Denied);
+    }
 
     #[test]
     fn only_entering_or_leaving_live_is_reported() {

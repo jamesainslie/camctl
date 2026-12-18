@@ -34,6 +34,10 @@ const STALL_AFTER: Duration = Duration::from_secs(4);
 pub(super) const MAX_RESTARTS: u32 = 3;
 /// How long a rebuild waits for the old session to finish stopping.
 const IDLE_WITHIN: Duration = Duration::from_secs(5);
+/// How long a session may take to open before the open is given up. A
+/// camera waking from its own sleep can take a few seconds; one that
+/// takes longer is most likely wedged.
+const OPEN_WITHIN: Duration = Duration::from_secs(10);
 /// The format to ask the camera for.
 const WANT: Want = Want {
     width: 960,
@@ -46,8 +50,10 @@ const WANT: Want = Want {
 pub(super) enum StreamPhase {
     /// No session, or one that is not streaming.
     Stopped,
-    /// A session is being opened on its capture queue.
-    Opening,
+    /// A session is being opened on its capture queue. `streaming` is
+    /// whether it is to stream once it arrives, as far as the stream
+    /// knows: no pause has come in meanwhile.
+    Opening { streaming: bool },
     /// Streaming, or starting to.
     Running,
     /// A stuck session was stopped and is being waited for, to be
@@ -157,6 +163,10 @@ pub(super) struct Stream {
     /// Shut down while a session was opening: these fire once it has
     /// arrived and been released.
     closed: Vec<oneshot::Sender<()>>,
+    /// The cameras were followed while a session was on its way, and the
+    /// preview kept only because it counted as working: should that open
+    /// fail, they are to be followed again.
+    pub(super) follow_if_open_fails: bool,
 }
 
 impl Stream {
@@ -178,6 +188,7 @@ impl Stream {
             opening: None,
             rebuild: None,
             closed: Vec::new(),
+            follow_if_open_fails: false,
         }
     }
 
@@ -189,9 +200,14 @@ impl Stream {
         matches!(self.phase, StreamPhase::Closing { .. })
     }
 
+    /// Whether a session is on its way.
+    pub(super) fn is_opening(&self) -> bool {
+        matches!(self.phase, StreamPhase::Opening { .. })
+    }
+
     /// Whether there is a capture session, or one on its way.
     pub(super) fn has_camera(&self) -> bool {
-        self.session.is_some() || self.phase == StreamPhase::Opening
+        self.session.is_some() || self.is_opening()
     }
 
     /// Start a stopped session. Returns whether it started: not without a
@@ -210,19 +226,24 @@ impl Stream {
     }
 
     /// Stop streaming: the camera light goes off and the watchdog stops.
-    /// Returns whether it was streaming.
+    /// Returns whether it was streaming, or about to: a session being
+    /// rebuilt or opened that no pause had stopped yet.
     pub(super) fn stop(&mut self) -> bool {
-        let Some(session) = &self.session else {
-            return false;
-        };
         match self.phase {
             StreamPhase::Running => {
+                let Some(session) = &self.session else {
+                    return false;
+                };
                 session.stop();
                 self.phase = StreamPhase::Stopped;
             }
             // Already stopped by the rebuild.
             StreamPhase::Rebuilding { streaming: true } => {
                 self.phase = StreamPhase::Rebuilding { streaming: false };
+            }
+            // The open goes on; the session arrives stopped and stays so.
+            StreamPhase::Opening { streaming: true } => {
+                self.phase = StreamPhase::Opening { streaming: false };
             }
             _ => return false,
         }
@@ -234,12 +255,43 @@ impl Stream {
         true
     }
 
+    /// Undo a pause that came in while a session was being rebuilt or
+    /// opened, so it streams once it arrives. Returns whether there was
+    /// such a pause.
+    pub(super) fn unpause(&mut self) -> bool {
+        match self.phase {
+            StreamPhase::Rebuilding { streaming: false } => {
+                self.phase = StreamPhase::Rebuilding { streaming: true };
+            }
+            StreamPhase::Opening { streaming: false } => {
+                self.phase = StreamPhase::Opening { streaming: true };
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// An open took too long: cancel it, so nothing counts on a session
+    /// that may never come. Returns whether there was an open to give up.
+    /// One asked for before the stream closed is waited for all the same,
+    /// so the senders `close` keeps still fire once it is back.
+    pub(super) fn give_up_open(&mut self) -> bool {
+        if !self.is_opening() {
+            return false;
+        }
+        // Dropping the handle cancels the open: should it ever finish, it
+        // reports cancelled and leaves the camera's format alone.
+        self.open = None;
+        self.phase = StreamPhase::Stopped;
+        true
+    }
+
     /// Stop for good. `stopped` fires once the capture queue is idle, so
     /// the preview can then be dropped without blocking.
     pub(super) fn close(&mut self, stopped: oneshot::Sender<()>) {
         let awaiting_open = matches!(
             self.phase,
-            StreamPhase::Opening
+            StreamPhase::Opening { .. }
                 | StreamPhase::Closing {
                     awaiting_open: true
                 }
@@ -304,15 +356,19 @@ impl Preview {
         // The menu checks the camera from here on, as it did while the
         // camera was picked as the preview opened.
         cx.emit(PreviewEvent::Camera(camera.unique_id.clone().into()));
-        self.open_session(Source::Picked(camera.unique_id.clone()), cx);
+        self.open_session(Source::Picked(camera.unique_id.clone()), true, cx);
         cx.notify();
     }
 
     /// Open a session off the UI thread; it arrives in `session_opened`.
     /// Replacing the handle and the task cancels an open still in flight
     /// and drops whatever it delivers, which is safe anywhere: a session
-    /// that has just opened never started.
-    fn open_session(&mut self, source: Source, cx: &mut Context<Self>) {
+    /// that has just opened never started. `streaming` is false when a
+    /// pause already stands (a rebuild interrupted by one, say).
+    ///
+    /// An open that has not arrived within `OPEN_WITHIN` is given up
+    /// (see `open_overdue`).
+    fn open_session(&mut self, source: Source, streaming: bool, cx: &mut Context<Self>) {
         let first = matches!(source, Source::Picked(_));
         let wake = self.stream.wake.clone();
         let wake = move || {
@@ -324,13 +380,59 @@ impl Preview {
         };
         let (Source::Picked(unique_id) | Source::Again(unique_id)) = source;
         self.stream.open = Some(Session::open_unique_id(unique_id, WANT, wake, done));
-        self.stream.phase = StreamPhase::Opening;
+        self.stream.phase = StreamPhase::Opening { streaming };
         self.stream.opening = Some(cx.spawn(async move |this, cx| {
-            let Ok(opened) = rx.await else {
-                return;
+            let timeout = cx.background_executor().timer(OPEN_WITHIN);
+            let opened = match select(rx, Box::pin(timeout)).await {
+                Either::Left((Ok(opened), _)) => opened,
+                Either::Left((Err(_), _)) => return,
+                Either::Right(((), rx)) => {
+                    let wait = this.update(cx, Preview::open_overdue).unwrap_or(false);
+                    if !wait {
+                        return;
+                    }
+                    // Closed meanwhile: wait for the late session, which
+                    // is cancelled, so the closed senders fire.
+                    let Ok(opened) = rx.await else {
+                        return;
+                    };
+                    opened
+                }
             };
             let _ = this.update(cx, |this, cx| this.session_opened(opened, first, cx));
         }));
+    }
+
+    /// An open has not arrived within `OPEN_WITHIN`: give it up and say
+    /// so, unless the preview closed meanwhile, which waits for it all the
+    /// same. Returns whether to keep waiting.
+    fn open_overdue(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.stream.give_up_open() {
+            return self.stream.is_closing();
+        }
+        trace(&format!(
+            "the camera did not open within {}s; giving up",
+            OPEN_WITHIN.as_secs()
+        ));
+        self.stream.frame = None;
+        self.set_status(
+            Status::Failed(
+                "The camera did not open. Unplug it and plug it back in, or choose Reconnect Camera in the menu."
+                    .into(),
+            ),
+            cx,
+        );
+        self.open_failed(cx);
+        cx.notify();
+        false
+    }
+
+    /// An open failed or was given up, so the preview no longer counts as
+    /// having a camera: tell the menu bar, and whether a follow of the
+    /// cameras kept the preview only because the open was under way.
+    fn open_failed(&mut self, cx: &mut Context<Self>) {
+        let follow = std::mem::take(&mut self.stream.follow_if_open_fails);
+        cx.emit(PreviewEvent::OpenFailed { follow });
     }
 
     /// A session asked for by `open_session` arrived, or failed to.
@@ -367,6 +469,8 @@ impl Preview {
                     return;
                 };
                 let session = pending.into_session(main_thread);
+                // Working: a follow that kept the preview was right.
+                self.stream.follow_if_open_fails = false;
                 match format {
                     Ok(Some(c)) => trace(&format!(
                         "streaming {:?} {}x{}",
@@ -395,11 +499,15 @@ impl Preview {
             Err(CaptureError::Cancelled) => trace("camera open cancelled"),
             Err(CaptureError::NotConnected) => {
                 trace("camera no longer connected");
+                self.stream.frame = None;
                 self.set_status(Status::NoCamera, cx);
+                self.open_failed(cx);
             }
             Err(e) => {
                 trace(&format!("capture session failed: {e}"));
+                self.stream.frame = None;
                 self.set_status(Status::Failed(e.to_string().into()), cx);
+                self.open_failed(cx);
             }
         }
         cx.notify();
@@ -482,7 +590,8 @@ impl Preview {
     /// new one.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.stream.session else {
-            self.reopen_session(cx);
+            let streaming = self.stream.is_running();
+            self.reopen_session(streaming, cx);
             return;
         };
         self.stream.phase = StreamPhase::Rebuilding {
@@ -507,12 +616,12 @@ impl Preview {
     fn rebuilt(&mut self, idle: bool, cx: &mut Context<Self>) {
         // Closed meanwhile: the old session stays for `shut_down` to wait
         // on.
-        if !matches!(self.stream.phase, StreamPhase::Rebuilding { .. }) {
+        let StreamPhase::Rebuilding { streaming } = self.stream.phase else {
             return;
-        }
+        };
         self.stream.phase = StreamPhase::Stopped;
         if idle {
-            self.reopen_session(cx);
+            self.reopen_session(streaming, cx);
         } else {
             trace("camera did not stop; giving up");
             self.set_status(
@@ -527,8 +636,13 @@ impl Preview {
 
     /// Drop the current session, whose queue the caller made sure is
     /// idle, and open the same camera again, looked up afresh: if it
-    /// reconnected (during sleep, say) the old handle is dead.
-    fn reopen_session(&mut self, cx: &mut Context<Self>) {
+    /// reconnected (during sleep, say) the old handle is dead. `streaming`
+    /// is false when a pause came in during the rebuild.
+    ///
+    /// The old session's last frame goes, and a stream still showing as
+    /// live is starting again, so the menu bar stops showing it live
+    /// while the new session opens, however long that takes.
+    fn reopen_session(&mut self, streaming: bool, cx: &mut Context<Self>) {
         if self.stream.is_closing() {
             return;
         }
@@ -536,7 +650,11 @@ impl Preview {
             return;
         };
         self.stream.session = None;
-        self.open_session(Source::Again(unique_id), cx);
+        self.stream.frame = None;
+        if self.status == Status::Live {
+            self.set_status(Status::Starting, cx);
+        }
+        self.open_session(Source::Again(unique_id), streaming, cx);
         cx.notify();
     }
 
@@ -603,7 +721,82 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RESTARTS, Stall, Watch};
+    use futures::channel::mpsc::unbounded;
+    use futures::channel::oneshot;
+
+    use super::{MAX_RESTARTS, Stall, Stream, StreamPhase, Watch};
+
+    /// A stream with a session on its way, after a stall that took two
+    /// restarts, as a rebuild's reopen leaves it.
+    fn reopening() -> Stream {
+        let (wake, _) = unbounded();
+        let mut stream = Stream::new(None, wake);
+        assert_eq!(stream.watch.check(0), Stall::Restart { restart: 1 });
+        assert_eq!(stream.watch.check(0), Stall::Rebuild { restart: 2 });
+        stream.phase = StreamPhase::Opening { streaming: true };
+        stream
+    }
+
+    #[test]
+    fn a_session_on_its_way_counts_as_a_camera() {
+        let stream = reopening();
+        assert!(stream.has_camera());
+        assert!(stream.is_opening());
+    }
+
+    #[test]
+    fn a_pause_while_a_session_opens_is_a_pause_and_forgets_restarts() {
+        let mut stream = reopening();
+        assert!(stream.stop(), "the pause counts");
+        assert_eq!(stream.phase, StreamPhase::Opening { streaming: false });
+        assert!(!stream.stop(), "a second pause is nothing new");
+        // The stall the open was recovering from starts afresh.
+        assert_eq!(stream.watch.check(0), Stall::Restart { restart: 1 });
+        assert!(stream.is_opening(), "the open goes on");
+    }
+
+    #[test]
+    fn coming_back_while_a_session_opens_unpauses_it() {
+        let mut stream = reopening();
+        assert!(!stream.unpause(), "it was never paused");
+        assert!(stream.stop());
+        assert!(stream.unpause());
+        assert_eq!(stream.phase, StreamPhase::Opening { streaming: true });
+        assert!(!stream.start(), "nothing to start until it arrives");
+    }
+
+    #[test]
+    fn coming_back_during_a_rebuild_unpauses_it() {
+        let mut stream = reopening();
+        stream.phase = StreamPhase::Rebuilding { streaming: false };
+        assert!(stream.unpause());
+        assert_eq!(stream.phase, StreamPhase::Rebuilding { streaming: true });
+    }
+
+    #[test]
+    fn an_open_that_takes_too_long_is_given_up_and_is_no_camera() {
+        let mut stream = reopening();
+        assert!(stream.give_up_open());
+        assert_eq!(stream.phase, StreamPhase::Stopped);
+        assert!(!stream.has_camera());
+        assert!(!stream.is_opening());
+        assert!(!stream.give_up_open(), "nothing left to give up");
+    }
+
+    #[test]
+    fn a_closing_stream_keeps_waiting_for_a_late_open() {
+        let mut stream = reopening();
+        let (stopped, mut fired) = oneshot::channel();
+        stream.close(stopped);
+        assert!(!stream.give_up_open());
+        assert_eq!(
+            stream.phase,
+            StreamPhase::Closing {
+                awaiting_open: true
+            }
+        );
+        assert_eq!(fired.try_recv(), Ok(None), "it fires once the open is back");
+    }
 
     #[test]
     fn flowing_frames_keep_the_stream_and_forget_restarts() {
