@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use camctl_core::motion::{Fov, Limits, Rig, Speeds, Stick, Targets};
+use camctl_core::motion::{Fov, Limits, PanDirection, Rig, Speeds, Stick, Targets};
 use camctl_core::pose::Pose;
 use camctl_core::pose_keeper::{Effects, Link, PoseKeeper, SETTLE, Sleep, pose_to_keep};
 use camctl_uvc::{Control, Value};
@@ -16,7 +16,7 @@ fn rig() -> Rig {
         pan_limits: Limits::new(-130.0, 130.0),
         tilt_limits: Limits::new(-90.0, 90.0),
         zoom_limits: Limits::new(0.0, 100.0),
-        pan_sign: -1.0,
+        pan_direction: PanDirection::LeftPositive,
     }
 }
 
@@ -32,7 +32,10 @@ fn link_at(rig: Rig) -> Link {
     Link {
         rig,
         speeds: SPEEDS,
-        fov: Fov::OBSBOT_TINY_2_LITE,
+        fov: Fov {
+            horizontal_degrees: 67.2,
+            max_zoom_factor: 4.0,
+        },
         can_aim: true,
         can_zoom: true,
         sleep_tilt: Some(-80.0),

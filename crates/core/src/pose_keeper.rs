@@ -60,14 +60,14 @@ pub struct Link {
     pub rig: Rig,
     /// Top speeds for held input.
     pub speeds: Speeds,
-    /// The lens, for click-to-aim (see [`crate::quirks::fov`]).
+    /// The lens, for click-to-aim (see [`crate::quirks::CameraQuirks::fov`]).
     pub fov: Fov,
     /// Whether the camera answers absolute pan and tilt.
     pub can_aim: bool,
     /// Whether the camera answers absolute zoom.
     pub can_zoom: bool,
     /// Where this camera tilts to sleep, if not the bottom of its range
-    /// (see [`crate::quirks::sleep_tilt`]).
+    /// (see [`crate::quirks::CameraQuirks::sleep_tilt`]).
     pub sleep_tilt: Option<f64>,
 }
 
