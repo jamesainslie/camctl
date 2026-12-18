@@ -52,6 +52,30 @@ impl Listings {
     }
 }
 
+/// Orders camera choices made from the menu. Each choice waits for its
+/// own listing, and listings can finish in any order, so only the last
+/// choice made is applied: an earlier one that finishes late (or early)
+/// does nothing.
+#[derive(Debug, Default)]
+pub struct Choices {
+    /// The last choice made.
+    last: u64,
+}
+
+impl Choices {
+    /// A camera was chosen: the number to check it with once its listing
+    /// is in.
+    pub fn start(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// Whether `choice` is still the last one made, to apply.
+    pub fn is_latest(&self, choice: u64) -> bool {
+        choice == self.last
+    }
+}
+
 /// List the connected cameras on `executor`, in AVFoundation's order.
 pub fn list(executor: &BackgroundExecutor) -> Task<Vec<Camera>> {
     executor.spawn(async { list_now() })
@@ -65,7 +89,7 @@ fn list_now() -> Vec<Camera> {
 
 #[cfg(test)]
 mod tests {
-    use super::Listings;
+    use super::{Choices, Listings};
 
     #[test]
     fn a_listing_is_shown_when_nothing_newer_has_been() {
@@ -85,5 +109,34 @@ mod tests {
         let newer = listings.start();
         assert!(listings.finish(newer));
         assert!(!listings.finish(older));
+    }
+
+    #[test]
+    fn a_lone_choice_is_applied() {
+        let mut choices = Choices::default();
+        let only = choices.start();
+        assert!(choices.is_latest(only));
+    }
+
+    #[test]
+    fn an_older_choice_that_finishes_late_is_dropped() {
+        // Choose A, then B; B's listing finishes first and is applied.
+        // A's finishing later must not take the choice back to A.
+        let mut choices = Choices::default();
+        let a = choices.start();
+        let b = choices.start();
+        assert!(choices.is_latest(b));
+        assert!(!choices.is_latest(a));
+    }
+
+    #[test]
+    fn an_older_choice_that_finishes_first_is_dropped_too() {
+        // B replaced A before A's listing came back, so A is not opened
+        // only to be switched away from.
+        let mut choices = Choices::default();
+        let a = choices.start();
+        let b = choices.start();
+        assert!(!choices.is_latest(a));
+        assert!(choices.is_latest(b));
     }
 }
