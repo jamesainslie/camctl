@@ -109,28 +109,93 @@ pub fn release(version: Option<String>, dry_run: bool) -> Result<()> {
     run("git", &["commit", "-m", &format!("chore(release): {tag}")])?;
     println!(
         "Prepared {tag}. Next: push this branch, open a PR, merge it, then run \
-         `cargo xtask tag` on main and push the tag."
+         `cargo xtask tag --push` on an up-to-date main."
     );
     Ok(())
 }
 
-/// Tag HEAD with the version in Cargo.toml. Pushes nothing.
-pub fn tag() -> Result<()> {
-    require_clean_tree()?;
-    let version = current_version()?;
-    let log = Changelog::parse(&read("CHANGELOG.md")?)?;
-    if log.notes(&version).is_none() {
+/// What `cargo xtask tag` looks at before it tags HEAD.
+#[derive(Debug)]
+struct TagState<'a> {
+    /// `git status --porcelain`: empty for a clean tree.
+    status: &'a str,
+    /// The commit HEAD names.
+    head: &'a str,
+    /// The commit `origin/main` names, just fetched.
+    origin_main: &'a str,
+    /// The workspace version in Cargo.toml.
+    version: &'a Version,
+    /// Whether CHANGELOG.md has a section for `version`.
+    has_notes: bool,
+    /// Whether the tag for `version` exists already.
+    tag_exists: bool,
+}
+
+/// The first seven characters of a commit hash, as git shows it.
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// The tag to make for `state`, or why HEAD must not be tagged. A release
+/// tag goes only on a clean checkout of the tip of `origin/main`, so what
+/// is tagged is exactly what was reviewed and merged.
+fn tag_to_make(state: &TagState<'_>) -> Result<String> {
+    if !state.status.is_empty() {
+        bail!(
+            "the working tree has uncommitted changes:\n{}",
+            state.status
+        );
+    }
+    if state.head != state.origin_main {
+        bail!(
+            "HEAD ({}) is not origin/main ({}); tag only the merged release, \
+             from an up-to-date main: git switch main && git pull --ff-only",
+            short(state.head),
+            short(state.origin_main)
+        );
+    }
+    let version = state.version;
+    if !state.has_notes {
         bail!("CHANGELOG.md has no ## [{version}] section; run `cargo xtask release` first");
     }
     let tag = format!("v{version}");
-    if tag_exists(&tag) {
+    if state.tag_exists {
         bail!("tag {tag} already exists");
     }
+    Ok(tag)
+}
+
+/// Tag HEAD with the version in Cargo.toml, once HEAD is a clean checkout
+/// of the freshly fetched `origin/main`. With `push`, push the tag to
+/// origin, which publishes the release.
+pub fn tag(push: bool) -> Result<()> {
+    let status = output("git", &["status", "--porcelain"])?;
+    run("git", &["fetch", "--quiet", "origin", "main"])?;
+    let head = output("git", &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let origin_main = output(
+        "git",
+        &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+    )?;
+    let version = current_version()?;
+    let log = Changelog::parse(&read("CHANGELOG.md")?)?;
+    let tag = tag_to_make(&TagState {
+        status: &status,
+        head: &head,
+        origin_main: &origin_main,
+        version: &version,
+        has_notes: log.notes(&version).is_some(),
+        tag_exists: tag_exists(&format!("v{version}")),
+    })?;
     run(
         "git",
         &["tag", "-a", &tag, "-m", &format!("camctl {version}")],
     )?;
-    println!("Tagged {tag}. Push it to publish: git push origin {tag}");
+    if push {
+        run("git", &["push", "origin", &format!("refs/tags/{tag}")])?;
+        println!("Tagged and pushed {tag}; the release workflow publishes it.");
+    } else {
+        println!("Tagged {tag}. Push it to publish: git push origin {tag}");
+    }
     Ok(())
 }
 
@@ -147,3 +212,7 @@ pub fn verify_tag(tag: &str) -> Result<()> {
     eprintln!("{tag} matches Cargo.toml and CHANGELOG.md");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "release_tests.rs"]
+mod tests;

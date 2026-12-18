@@ -417,7 +417,7 @@ runs the same tasks locally and in CI:
 | `cargo xtask install-hooks` | Point git at `.githooks`: a format check before each commit and `cargo xtask ci` before each push |
 | `cargo xtask changelog-check` | Fails unless `CHANGELOG.md` changed against `origin/main` (CI runs it on PRs) |
 | `cargo xtask release` | Changelog-driven release preparation: derive the version, cut the changelog, set the version, commit |
-| `cargo xtask tag` | Tag `main` after a release PR merges |
+| `cargo xtask tag [--push]` | Tag `main` after a release PR merges: fetches, requires a clean HEAD equal to `origin/main`, and with `--push` pushes the tag |
 | `cargo xtask verify-tag TAG` | Fails unless the tag matches `Cargo.toml` and the changelog (the release workflow runs it) |
 | `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/` |
 | `cargo xtask homebrew --tap DIR [--sums FILE]` | Write the Homebrew cask and formula for the current version into a clone of yaklabco/homebrew-tap, from `dist/SHA256SUMS` by default |

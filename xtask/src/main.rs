@@ -61,8 +61,13 @@ enum Task {
         dry_run: bool,
     },
     /// Tag HEAD with the version in Cargo.toml, after the release PR has
-    /// merged. Pushes nothing.
-    Tag,
+    /// merged. HEAD must be a clean checkout of `origin/main`, fetched
+    /// first. Pushes nothing unless asked.
+    Tag {
+        /// Push the tag to origin, which publishes the release.
+        #[arg(long)]
+        push: bool,
+    },
     /// Check that a pushed tag matches Cargo.toml and the changelog.
     VerifyTag { tag: String },
     /// Build the release artifacts into dist/.
@@ -144,7 +149,7 @@ fn main() -> Result<()> {
         Task::ChangelogCheck { base } => release::changelog_check(&base),
         Task::Notes { version } => release::notes(version),
         Task::Release { version, dry_run } => release::release(version, dry_run),
-        Task::Tag => release::tag(),
+        Task::Tag { push } => release::tag(push),
         Task::VerifyTag { tag } => release::verify_tag(&tag),
         Task::Dist => dist::dist(),
         Task::Homebrew { tap, sums } => dist::homebrew_task(
