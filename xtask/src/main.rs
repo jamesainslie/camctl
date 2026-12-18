@@ -9,6 +9,7 @@ mod commit_msg;
 mod dist;
 mod homebrew;
 mod manifest;
+mod pre_push;
 mod proc;
 mod release;
 mod tools;
@@ -41,9 +42,19 @@ enum Task {
     /// The checks that build, on macOS: Clippy, rustdoc and the tests with
     /// warnings denied, then smoke tests of the CLI and the app bundle.
     Check,
-    /// Use the repository's git hooks: a format check before each commit
-    /// and `cargo xtask ci` before each push.
+    /// Use the repository's git hooks: a format check and a Conventional
+    /// Commits subject for each commit, and `cargo xtask pre-push` before
+    /// each push.
     InstallHooks,
+    /// The fast checks the pushed commits need (the pre-push hook): the
+    /// matching lint steps, and Clippy when Rust inputs changed. Reads the
+    /// ref updates git passes the hook on standard input.
+    PrePush {
+        /// The remote being pushed to, as git passes it to the hook.
+        remote: Option<String>,
+        /// The remote's URL, as git passes it to the hook (unused).
+        url: Option<String>,
+    },
     /// Fail unless the commit message in FILE has a Conventional Commits
     /// subject (the commit-msg hook).
     CommitMsg {
@@ -153,6 +164,7 @@ fn main() -> Result<()> {
         Task::Lint => checks::lint(),
         Task::Check => checks::check(),
         Task::InstallHooks => checks::install_hooks(),
+        Task::PrePush { remote, .. } => checks::pre_push(remote.as_deref()),
         Task::CommitMsg { file } => commit_msg::hook(&file),
         Task::ChangelogCheck { base } => release::changelog_check(&base),
         Task::Notes { version } => release::notes(version),

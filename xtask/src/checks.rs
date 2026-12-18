@@ -1,12 +1,15 @@
 //! The checks: `cargo xtask lint` (no build), `cargo xtask check` (builds,
 //! macOS only), both as `cargo xtask ci`, and the git hooks that run them.
 
+use std::collections::BTreeSet;
+use std::io::{IsTerminal as _, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::changelog::{Changelog, workspace_version};
+use crate::pre_push::{self, Checks};
 use crate::proc::{
     all_passed, cargo, cargo_build, cargo_with, output, run, run_with, step, target_dir, tool,
 };
@@ -21,41 +24,139 @@ pub fn ci() -> Result<()> {
 /// The lint steps are independent and quick, so all of them run and every
 /// failure is reported at the end.
 pub fn lint() -> Result<()> {
+    lint_only(Checks::all())
+}
+
+/// The lint steps that `checks` asks for, in `lint`'s order. All of them
+/// run, and every failure is reported at the end.
+fn lint_only(checks: Checks) -> Result<()> {
     let shellcheck = tool("shellcheck");
-    all_passed(
-        "lint",
-        [
-            step("rustfmt", || run("cargo", &["fmt", "--all", "--check"])),
-            step("workspace rules", workspace_rules),
-            step("pinned tools", require_tools),
-            step("workflows: actionlint and shellcheck", || {
-                run(&tool("actionlint"), &[&format!("-shellcheck={shellcheck}")])
-            }),
-            step("workflows: zizmor", || {
-                run(
-                    &tool("zizmor"),
-                    &[
-                        "--offline",
-                        "--no-progress",
-                        "--persona",
-                        "pedantic",
-                        ".github",
-                    ],
-                )
-            }),
-            step("shell scripts: shellcheck", || {
-                let scripts = shell_scripts()?;
-                let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
-                run(&shellcheck, &scripts)
-            }),
-            step("dependencies: cargo-deny", || {
-                run(
-                    &tool("cargo-deny"),
-                    &["--locked", "check", "--deny", "warnings"],
-                )
-            }),
-        ],
-    )
+    let mut results = Vec::new();
+    if checks.rust {
+        results.push(step("rustfmt", || {
+            run("cargo", &["fmt", "--all", "--check"])
+        }));
+    }
+    if checks.workspace {
+        results.push(step("workspace rules", workspace_rules));
+    }
+    if checks.tools {
+        results.push(step("pinned tools", require_tools));
+    }
+    if checks.workflows {
+        results.push(step("workflows: actionlint and shellcheck", || {
+            run(&tool("actionlint"), &[&format!("-shellcheck={shellcheck}")])
+        }));
+        results.push(step("workflows: zizmor", || {
+            run(
+                &tool("zizmor"),
+                &[
+                    "--offline",
+                    "--no-progress",
+                    "--persona",
+                    "pedantic",
+                    ".github",
+                ],
+            )
+        }));
+    }
+    if checks.shell {
+        results.push(step("shell scripts: shellcheck", || {
+            let scripts = shell_scripts()?;
+            let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+            run(&shellcheck, &scripts)
+        }));
+    }
+    if checks.dependencies {
+        results.push(step("dependencies: cargo-deny", || {
+            run(
+                &tool("cargo-deny"),
+                &["--locked", "check", "--deny", "warnings"],
+            )
+        }));
+    }
+    all_passed("lint", results)
+}
+
+/// Clippy on every target and feature, with warnings denied.
+fn clippy() -> Result<()> {
+    cargo(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])
+}
+
+/// The fast checks before a push (the pre-push hook): the lint steps and
+/// Clippy that the pushed commits need, judged from the ref updates git
+/// passes the hook on standard input. A push of documentation alone runs
+/// none of them; a push whose changes cannot be listed runs them all.
+/// `remote` is the remote git pushes to, the hook's first argument.
+pub fn pre_push(remote: Option<&str>) -> Result<()> {
+    let checks = if let Some(paths) = pushed_paths(remote) {
+        pre_push::classify(paths.iter().map(String::as_str))
+    } else {
+        eprintln!("pre-push: could not list what the push changes; running every fast check");
+        Checks::all()
+    };
+    if checks.is_empty() {
+        eprintln!("pre-push: the push changes nothing the checks cover; skipping them");
+        return Ok(());
+    }
+    if !checks.rust {
+        eprintln!("pre-push: the push changes no Rust inputs; skipping rustfmt and Clippy");
+    }
+    lint_only(checks)?;
+    if checks.rust {
+        if cfg!(target_os = "macos") {
+            step("clippy", clippy)?;
+        } else {
+            eprintln!("pre-push: Clippy builds the macOS-only crates, so it runs on macOS only");
+        }
+    }
+    Ok(())
+}
+
+/// The paths the commits being pushed touch, from the pre-push hook's
+/// standard input: for each ref, the commits not yet on the remote. `None`
+/// when that cannot be worked out.
+fn pushed_paths(remote: Option<&str>) -> Option<Vec<String>> {
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return None;
+    }
+    let mut updates = String::new();
+    stdin.read_to_string(&mut updates).ok()?;
+    let mut paths = BTreeSet::new();
+    for update in pre_push::parse_updates(&updates)? {
+        // A new ref has no remote commit: compare with everything the
+        // remote's branches already hold.
+        let not = match &update.remote {
+            Some(commit) => commit.clone(),
+            None => format!("--remotes={}", remote?),
+        };
+        let changed = output(
+            "git",
+            &[
+                "log",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-m",
+                &update.local,
+                "--not",
+                &not,
+            ],
+        )
+        .ok()?;
+        paths.extend(changed.lines().filter(|l| !l.is_empty()).map(str::to_owned));
+    }
+    Some(paths.into_iter().collect())
 }
 
 /// The checks that build: Clippy, rustdoc and the tests with warnings
@@ -64,18 +165,7 @@ pub fn check() -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("cargo xtask check builds the macOS-only crates; run it on macOS");
     }
-    step("clippy", || {
-        cargo(&[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ])
-    })?;
+    step("clippy", clippy)?;
     step("rustdoc", || {
         cargo_with(
             &[

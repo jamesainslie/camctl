@@ -29,3 +29,18 @@ fn commit_msg_takes_the_message_file() {
         Task::CommitMsg { file } if file == std::path::Path::new(".git/COMMIT_EDITMSG")
     ));
 }
+
+#[test]
+fn pre_push_takes_the_hook_arguments() {
+    assert!(matches!(
+        parse(&["pre-push", "origin", "git@github.com:jamesainslie/camctl.git"]),
+        Task::PrePush { remote: Some(r), url: Some(_) } if r == "origin"
+    ));
+    assert!(matches!(
+        parse(&["pre-push"]),
+        Task::PrePush {
+            remote: None,
+            url: None
+        }
+    ));
+}
