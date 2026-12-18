@@ -88,7 +88,9 @@ pub(super) enum LinkStatus<'a> {
 /// The bar's hint for the link as it stands.
 pub(super) fn hint(status: LinkStatus<'_>) -> String {
     match status {
-        LinkStatus::Up => "drag to look · click to aim · scroll to zoom".to_owned(),
+        LinkStatus::Up => {
+            "drag to look · click to aim · scroll to zoom · ? for shortcuts".to_owned()
+        }
         LinkStatus::Connecting => "reconnecting to the camera's controls…".to_owned(),
         LinkStatus::Down => "controls lost · choose Reconnect Camera in the menu".to_owned(),
         LinkStatus::GaveUp(error) => {
@@ -627,7 +629,7 @@ mod tests {
     fn the_hint_follows_the_link() {
         assert_eq!(
             hint(LinkStatus::Up),
-            "drag to look · click to aim · scroll to zoom"
+            "drag to look · click to aim · scroll to zoom · ? for shortcuts"
         );
         assert_eq!(
             hint(LinkStatus::Connecting),

@@ -138,9 +138,12 @@ The preview is mirrored, as a mirror or a video call shows you, and every input 
 | `+` or `=`, and `-`, held | Zoom in or out at up to 60 zoom units per second |
 | Drag on the video | Joystick: direction and speed follow the offset from where the drag began. Speed grows with the square of the distance, from a 4 px dead zone to full speed at 140 px |
 | Click on the video | Aim the camera so the clicked point comes to the centre. A ring marks the point for 0.6 s |
-| Scroll on the video | Zoom by 4 units per scroll line, or 0.15 units per pixel on a trackpad |
-| On-video pad | Appears while the pointer is over the video. The arrow and zoom buttons move while pressed and held |
+| Scroll up or down on the video | Zoom by 4 units per scroll line, or 0.15 units per pixel on a trackpad |
+| Scroll sideways on the video | Pan by 4 degrees per scroll line, or 0.1 degrees per pixel on a trackpad, divided by the magnification. Moving two fingers left brings in what is to the right, as scrolling a wide picture would. Shift slows it to 30 percent, and Shift with a mouse wheel scrolls sideways. Each scroll moves along its main axis only |
+| Pinch on the video | Zoom by 50 units per doubling of the trackpad's magnification |
+| On-video pad | Appears while the pointer is over the video. The arrow and zoom buttons move while pressed and held. Each button's tooltip names what it does and its key |
 | `H`, `0`, or the pad's centre button | Home: pan and tilt to 0, zoom all the way out |
+| `?` | Show or hide every shortcut over the video. `Esc` or a click outside the list hides it. **Keyboard Shortcuts** in the menu bar menu shows the preview with the list open |
 
 Zoom units are the camera's own (0 to 100 on the Tiny 2 Lite). When several inputs are held, a drag takes precedence over a pad button, and a pad button over the keyboard. Held input is released when the window loses focus, so a missed key-up cannot leave the camera moving.
 

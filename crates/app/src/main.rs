@@ -529,6 +529,16 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
                 preview.update(cx, Preview::toggle_sleep);
             }
         }
+        StatusEvent::ShowShortcuts => {
+            show_preview(cx);
+            // Mid-switch, the preview is the closing one.
+            if cx.global::<Shell>().phase.is_switching() {
+                return;
+            }
+            if let Some((_, preview)) = cx.global::<Shell>().preview.clone() {
+                preview.update(cx, Preview::show_shortcuts);
+            }
+        }
         StatusEvent::Quit => quit(cx),
     }
 }

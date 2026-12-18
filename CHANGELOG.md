@@ -29,6 +29,15 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   zsh and fish completions.
 - `camctl dump-descriptor` writes the camera's raw USB configuration
   descriptor, for test fixtures.
+- Press `?` in the preview, or choose **Keyboard Shortcuts** in the menu
+  bar menu, to see every key and gesture over the video. `?` or `Esc`
+  hides them again, and the bar under the video mentions `?`.
+- The pad's buttons have tooltips naming what they do and their key,
+  such as "Pan left (Left arrow)", and are labelled for VoiceOver.
+- When camera access is off, the preview has an **Open Privacy
+  Settings** button that opens the Camera pane of System Settings.
+- On a trackpad, scrolling sideways pans and pinching zooms. Sideways
+  scrolling follows the mirrored picture, and Shift makes it finer.
 
 ### Changed
 
