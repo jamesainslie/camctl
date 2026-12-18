@@ -36,6 +36,9 @@ fn rust_inputs_need_the_rust_checks() {
         ".cargo/config.toml",
         "scripts/bundle.sh",
         "scripts/camctl.entitlements",
+        "crates/uvc/tests/fixtures/obsbot-tiny-2-lite-config.bin",
+        "crates/app/assets/icon.svg",
+        "xtask/templates/formula.rb",
     ] {
         let c = checks(&[path]);
         assert!(c.rust, "{path} should need the Rust checks");
@@ -49,7 +52,8 @@ fn look_alikes_are_not_rust_inputs() {
         "docs/rust.md",
         "notes.rst",
         "CargoNotes.md",
-        "crates/app/assets/icon.svg",
+        "crates/uvc/README.md",
+        "xtask/NOTES.md",
         "my-scripts/x.sh",
     ] {
         assert!(!checks(&[path]).rust, "{path} is not a Rust input");

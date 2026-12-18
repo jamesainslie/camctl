@@ -55,7 +55,9 @@ fn file_name(path: &str) -> &str {
 /// Whether a change to `path` can change what rustfmt or Clippy report,
 /// or how the workspace builds: Rust sources, Cargo manifests and lock
 /// files, the toolchain, lint, format and dependency policies, cargo's
-/// configuration, and `scripts/`, which bundle the app.
+/// configuration, `scripts/`, which bundle the app, and anything else under
+/// `crates/` or `xtask/` but documentation (`*.md`), since `include_bytes!`,
+/// `include_str!` and build scripts can read any file there.
 fn is_rust_input(path: &str) -> bool {
     let name = file_name(path);
     std::path::Path::new(path)
@@ -74,6 +76,10 @@ fn is_rust_input(path: &str) -> bool {
         )
         || path.starts_with("scripts/")
         || path.starts_with(".cargo/")
+        || ((path.starts_with("crates/") || path.starts_with("xtask/"))
+            && !std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md")))
 }
 
 /// The checks that changes to `paths` (relative to the workspace root)
