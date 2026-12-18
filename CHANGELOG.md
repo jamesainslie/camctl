@@ -59,6 +59,10 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 - When camctl gives up reaching the camera's controls, the bar under
   the video says why and suggests Reconnect Camera, even if the
   controls never opened.
+- `cargo xtask dist` refuses to start without a real signing identity,
+  and `scripts/bundle.sh release` no longer falls back to an ad-hoc
+  signature when the keychain has no Apple Development certificate. Only
+  debug builds fall back to ad hoc.
 
 ### Fixed
 

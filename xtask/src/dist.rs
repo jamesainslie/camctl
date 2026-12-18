@@ -59,9 +59,33 @@ fn notary(var: impl Fn(&str) -> Option<String>) -> Option<Notary> {
     })
 }
 
+/// The identity a release is signed with: `set` (`CAMCTL_SIGN_IDENTITY`)
+/// when it names one, else the keychain's Apple Development certificate,
+/// as `scripts/bundle.sh` picks, judged from `keychain`, the output of
+/// `security find-identity -v -p codesigning`. A release is never signed
+/// ad hoc: an error when `set` is `-`, or when it is unset or empty and the
+/// keychain has no such certificate.
+fn release_identity(set: Option<String>, keychain: &str) -> Result<String> {
+    match set.filter(|id| !id.is_empty()) {
+        Some(id) if id == "-" => anyhow::bail!(
+            "a release must not be signed ad hoc; set CAMCTL_SIGN_IDENTITY to a signing identity, not -"
+        ),
+        Some(id) => Ok(id),
+        None if keychain.contains("\"Apple Development") => Ok("Apple Development".to_owned()),
+        None => anyhow::bail!(
+            "no signing identity for a release: set CAMCTL_SIGN_IDENTITY, or add an Apple Development certificate to the keychain"
+        ),
+    }
+}
+
 /// Build the release artifacts into dist/: the app zip (notarized when
 /// credentials are present), the CLI tarball and their checksums.
 pub fn dist() -> Result<()> {
+    // Before the long build: a release signed ad hoc would pass every step
+    // up to notarization, or ship unnotarized without it.
+    let keychain =
+        output("security", &["find-identity", "-v", "-p", "codesigning"]).unwrap_or_default();
+    let identity = release_identity(std::env::var("CAMCTL_SIGN_IDENTITY").ok(), &keychain)?;
     let version = current_version()?;
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -70,11 +94,15 @@ pub fn dist() -> Result<()> {
     let dist = root().join("dist");
     std::fs::create_dir_all(&dist)?;
 
-    // Pinned to dist/, whatever CAMCTL_BUNDLE_DIR the caller has set.
+    // Pinned to dist/, whatever CAMCTL_BUNDLE_DIR the caller has set, and
+    // to the identity checked above.
     run_with(
         &script("bundle.sh")?,
         &["release"],
-        &[("CAMCTL_BUNDLE_DIR", "dist")],
+        &[
+            ("CAMCTL_BUNDLE_DIR", "dist"),
+            ("CAMCTL_SIGN_IDENTITY", &identity),
+        ],
     )?;
     let cli = cargo_build(
         &["--release", "--locked", "--package", "camctl-cli"],
@@ -165,7 +193,8 @@ fn bundled_app(dir: Option<String>) -> PathBuf {
 
 /// Build and sign camctl.app with `scripts/bundle.sh`, as a debug build
 /// unless `release`, and with `open`, launch it. Without a signing
-/// certificate the script signs ad hoc and says so.
+/// certificate the script signs a debug build ad hoc and says so, and a
+/// release build fails.
 pub fn app(open: bool, release: bool) -> Result<()> {
     run(&script("bundle.sh")?, &[bundle_profile(release)])?;
     if open {

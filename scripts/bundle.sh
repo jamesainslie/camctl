@@ -10,9 +10,10 @@
 #   CAMCTL_JOBS            cargo parallelism (default 3; unset on CI means
 #                          all cores)
 #   CAMCTL_BUNDLE_DIR      where to put camctl.app (default dist)
-#   CAMCTL_SIGN_IDENTITY   codesign identity (default "Apple Development"
-#                          when the keychain holds one, else ad hoc with a
-#                          warning)
+#   CAMCTL_SIGN_IDENTITY   codesign identity (default "Apple Development";
+#                          a debug build without that certificate in the
+#                          keychain is signed ad hoc with a warning, and a
+#                          release build fails in codesign)
 #                          "-"             ad-hoc, without the warning (CI
 #                                          builds without secrets)
 #                          "Developer ID…" hardened runtime with the camera
@@ -26,10 +27,13 @@ else
   jobs_args=(-j "${CAMCTL_JOBS:-3}")
 fi
 # The signing identity: CAMCTL_SIGN_IDENTITY, else an Apple Development
-# certificate, else ad hoc, so a fresh clone builds without one.
+# certificate. A debug build without one is signed ad hoc, so a fresh
+# clone builds. A release never falls back to ad hoc; it fails in codesign.
 adhoc_fallback=""
 if [[ -n "${CAMCTL_SIGN_IDENTITY:-}" ]]; then
   identity="$CAMCTL_SIGN_IDENTITY"
+elif [[ "$profile" != debug ]]; then
+  identity="Apple Development"
 else
   identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   if [[ "$identities" == *'"Apple Development'* ]]; then

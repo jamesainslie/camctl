@@ -89,7 +89,8 @@ enum Task {
     /// Check that a pushed tag matches Cargo.toml and the changelog.
     VerifyTag { tag: String },
     /// Build and sign camctl.app with scripts/bundle.sh (a debug build by
-    /// default), signed ad hoc when there is no signing certificate.
+    /// default), a debug build signed ad hoc when there is no signing
+    /// certificate.
     App {
         /// Open the app once it is built.
         #[arg(long)]

@@ -285,9 +285,9 @@ open dist/camctl.app
 |----------|---------|-------------|
 | `CAMCTL_JOBS` | `3` | `cargo build -j` parallelism |
 | `CAMCTL_BUNDLE_DIR` | `dist` | Directory that receives `camctl.app` |
-| `CAMCTL_SIGN_IDENTITY` | `Apple Development`, or ad hoc when the keychain has no such certificate | `codesign` identity. `-` signs ad hoc without the warning |
+| `CAMCTL_SIGN_IDENTITY` | `Apple Development`, or for a debug build ad hoc when the keychain has no such certificate | `codesign` identity. `-` signs ad hoc without the warning |
 
-Without an Apple Development certificate in the keychain, as on a fresh machine, the script signs ad hoc and warns that macOS will ask for camera access again after every build. Set `CAMCTL_SIGN_IDENTITY=-` to choose ad hoc signing and silence the warning. If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
+Without an Apple Development certificate in the keychain, as on a fresh machine, a debug build is signed ad hoc with a warning that macOS will ask for camera access again after every build. A release build is never signed ad hoc by default: it fails in `codesign`, and `cargo xtask dist` refuses to start without a signing identity. Set `CAMCTL_SIGN_IDENTITY=-` to choose ad hoc signing and silence the warning. If the keychain holds more than one Apple Development certificate, `codesign` rejects the default as ambiguous. Set `CAMCTL_SIGN_IDENTITY` to the certificate's full name or SHA-1 hash from `security find-identity`.
 
 The app must run as a bundle because macOS grants camera access per signed app bundle, and the request must come from an app whose `Info.plist` carries `NSCameraUsageDescription`, the text shown in the permission prompt. The bundle also sets `LSUIElement`, which keeps the app out of the Dock. macOS remembers the grant by the app's code signature. A stable identity such as an Apple Development certificate keeps the grant across rebuilds; an ad hoc signature changes with every build, so macOS would ask again each time.
 
@@ -481,7 +481,7 @@ runs the same tasks locally and in CI:
 | `cargo xtask release` | Changelog-driven release preparation: derive the version, cut the changelog, set the version, commit |
 | `cargo xtask tag [--push]` | Tag `main` after a release PR merges: fetches, requires a clean HEAD equal to `origin/main`, and with `--push` pushes the tag |
 | `cargo xtask verify-tag TAG` | Fails unless the tag matches `Cargo.toml` and the changelog (the release workflow runs it) |
-| `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/` |
+| `cargo xtask dist` | Build the release zip, CLI tarball and checksums into `dist/`. Refuses to start without a signing identity (`CAMCTL_SIGN_IDENTITY`, not `-`, or an Apple Development certificate) |
 | `cargo xtask homebrew --tap DIR [--sums FILE]` | Write the Homebrew cask and formula for the current version into a clone of yaklabco/homebrew-tap, from `dist/SHA256SUMS` by default |
 | `cargo xtask notes [VERSION]` | Print a version's release notes from the changelog |
 | `cargo xtask version` | Print the workspace version |
