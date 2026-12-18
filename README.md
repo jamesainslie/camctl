@@ -372,7 +372,7 @@ When the camera refuses a write, camctl says why when it can: ``focus is under a
 
 ### JSON
 
-`--json` prints JSON from `list`, `controls`, `formats`, `get` and `point` with no arguments. Control values are strings in the form `set` takes, or `null` when the camera does not report them.
+`--json` prints JSON from `list`, `controls`, `formats`, `get`, `set` and `point`. Any other command, and `set --for`, refuses it with a usage error (exit 2). Control values are strings in the form `set` takes, or `null` when the camera does not report them.
 
 | Command | Shape |
 |---------|-------|
@@ -380,7 +380,8 @@ When the camera refuses a write, camctl says why when it can: ``focus is under a
 | `controls` | `[{"key", "name", "value", "min", "max", "step", "default", "error"}]` |
 | `get` | `{"key", "name", "value", "min", "max", "step", "default", "error"}` |
 | `formats` | `[{"format", "width", "height", "fps"}]` |
-| `point` | `{"right", "up", "zoom"}`, numbers or `null` |
+| `set` | The `get` object for the value read back. `"error"` says why the read-back failed |
+| `point` | `{"right", "up", "zoom"}`, numbers or `null`: where the camera points, or with `RIGHT UP` the aim sent |
 
 ### Exit status
 

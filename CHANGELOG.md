@@ -11,8 +11,12 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ### Added
 
-- `camctl --json` prints JSON from `list`, `controls`, `formats`, `get`
-  and `point`, in shapes `camctl --help` documents.
+- `camctl --json` prints JSON from `list`, `controls`, `formats`, `get`,
+  `set` (the value read back) and `point` (where the camera points, or
+  the aim it was sent), in shapes `camctl --help` documents. Commands
+  with nothing to print, such as `home`, `sleep`, `wake` and
+  `set --for`, refuse `--json` with a usage error instead of ignoring
+  it.
 - `camctl point` with no arguments prints where the camera points, in
   degrees right and up, and its zoom.
 - `camctl set zoom --by 10` and `camctl point --by 5 0` change by an

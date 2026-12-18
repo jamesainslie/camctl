@@ -48,7 +48,11 @@ JSON (--json):
   get       {\"key\", \"name\", \"value\", \"min\", \"max\", \"step\", \"default\", \"error\"}
             values are strings in the form `set` takes, null when unreported
   formats   [{\"format\", \"width\", \"height\", \"fps\"}]
-  point     {\"right\", \"up\", \"zoom\"}, numbers or null
+  set       the `get` object for the value read back; \"error\" says why
+            a read-back failed. Not with --for
+  point     {\"right\", \"up\", \"zoom\"}, numbers or null: where the camera
+            points, or with RIGHT UP the aim sent
+  Other commands refuse --json.
 
 ";
 
@@ -65,8 +69,8 @@ struct Cli {
     /// Default: the first.
     #[arg(short, long, global = true, value_name = "CAMERA")]
     camera: Option<Selector>,
-    /// Print JSON (list, controls, formats, get, and point with no
-    /// arguments); see --help for the shapes.
+    /// Print JSON (list, controls, formats, get, set and point); see
+    /// --help for the shapes.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -224,7 +228,42 @@ fn main() -> ExitCode {
     }
 }
 
+/// The commands that print JSON with `--json`, as its usage error names
+/// them.
+const JSON_COMMANDS: &str = "list, controls, formats, get, set and point";
+
+/// A usage error for `--json` on a command with nothing to print as JSON:
+/// `home`, `sleep`, `wake`, a timed move (`set --for`), `completions` and
+/// `dump-descriptor`. Checked before any camera is opened.
+fn check_json(cli: &Cli) -> Result<()> {
+    if !cli.json {
+        return Ok(());
+    }
+    let command = match &cli.command {
+        Command::List
+        | Command::Camera(
+            CameraCommand::Controls
+            | CameraCommand::Formats
+            | CameraCommand::Get { .. }
+            | CameraCommand::Set { duration: None, .. }
+            | CameraCommand::Point { .. },
+        ) => return Ok(()),
+        Command::Camera(CameraCommand::Set {
+            duration: Some(_), ..
+        }) => "set --for",
+        Command::Camera(CameraCommand::Home) => "home",
+        Command::Camera(CameraCommand::Sleep) => "sleep",
+        Command::Camera(CameraCommand::Wake) => "wake",
+        Command::Completions { .. } => "completions",
+        Command::DumpDescriptor => "dump-descriptor",
+    };
+    Err(exit::usage(format!(
+        "--json applies only to {JSON_COMMANDS}; {command} has no JSON output"
+    )))
+}
+
 fn run(cli: Cli) -> Result<()> {
+    check_json(&cli)?;
     let mut stdout = io::stdout().lock();
     match cli.command {
         Command::List => list(cli.json, &mut stdout),
@@ -309,6 +348,7 @@ fn drive<T: Transport>(
                 by,
                 duration,
             },
+            json,
             options.selector,
             io.hold,
             io.out,
@@ -319,7 +359,9 @@ fn drive<T: Transport>(
                 quirks,
                 (number(&right, by)?, number(&up, by)?),
                 by,
+                json,
                 io.pause,
+                io.out,
             ),
             _ => commands::aim(cam, quirks, json, io.pause, io.out),
         },
