@@ -148,6 +148,18 @@ fn an_inverted_range_never_panics() {
 }
 
 #[test]
+fn an_inverted_constant_range_clamps_everything_to_its_max() {
+    // `Limits::new` trusts its caller and keeps an inverted range as given;
+    // clamping then lands every value, NaN included, on `max`.
+    let l = Limits::new(10.0, -10.0);
+    assert!(close(l.min(), 10.0, 0.0) && close(l.max(), -10.0, 0.0));
+    for v in [-100.0, -10.0, 0.0, 10.0, 100.0, f64::NAN, f64::INFINITY] {
+        let c = l.clamp(v);
+        assert!(close(c, -10.0, 0.0), "{v} clamped to {c}");
+    }
+}
+
+#[test]
 fn a_zoom_outside_its_range_does_not_flip_the_aim() {
     let mut r = rig(PanDirection::RightPositive, 0.0);
     r.zoom = -50.0;

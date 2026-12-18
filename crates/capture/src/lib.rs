@@ -5,6 +5,8 @@
 //! Which camera to show, and a USB camera's identity, are pure policy and
 //! live in `camctl_core::selection` and `camctl_core::identity`.
 
+#![warn(missing_docs)]
+
 pub mod policy;
 mod session;
 mod slot;

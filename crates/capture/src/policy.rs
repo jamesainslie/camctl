@@ -20,17 +20,28 @@ pub enum Encoding {
 /// One format the camera offers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
+    /// How the format's frames arrive, and so what decoding they need.
     pub encoding: Encoding,
+    /// Frame width in pixels. 0 when the format reports no usable size.
     pub width: u32,
+    /// Frame height in pixels. 0 when the format reports no usable size,
+    /// which [`choose`] treats as the worst possible aspect match.
     pub height: u32,
+    /// The fastest frame rate the format supports, in frames per second.
+    /// Formats below 24 fps are never chosen.
     pub max_fps: f64,
 }
 
 /// The preview's size in device pixels, and the widest frame to consider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Want {
+    /// Preview width in device pixels (points times the backing scale).
     pub width: u32,
+    /// Preview height in device pixels, used only to prefer a format of
+    /// the same aspect ratio.
     pub height: u32,
+    /// The widest frame [`choose`] may pick, in pixels, whatever the
+    /// preview's size. Caps decode cost, for example 1920 to rule out 4K.
     pub max_width: u32,
 }
 

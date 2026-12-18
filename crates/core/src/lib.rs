@@ -3,6 +3,8 @@
 //! sleep and waking, camera identity and selection, probing a camera's
 //! controls, and per-camera quirks.
 
+#![warn(missing_docs)]
+
 pub mod health;
 pub mod identity;
 pub mod motion;

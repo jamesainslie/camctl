@@ -13,7 +13,8 @@
 //! Nothing here panics on bad input: non-finite values are ignored and
 //! ranges are clamped without `f64::clamp` (which panics when inverted).
 
-/// The range of one axis.
+/// The range of one axis, in that axis's units (degrees for pan and tilt,
+/// the camera's own units for zoom), both ends included.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     min: f64,
@@ -21,9 +22,10 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// A range from trusted constants. An inverted range still clamps
-    /// (to `min`) rather than panicking; use [`Limits::from_range`] for
-    /// values read from a device.
+    /// A range from trusted constants, kept exactly as given. An inverted
+    /// range (`min` above `max`) is not corrected: [`Limits::clamp`] then
+    /// returns `max` for every value rather than panicking. Use
+    /// [`Limits::from_range`] for values read from a device.
     #[must_use]
     pub const fn new(min: f64, max: f64) -> Self {
         Limits { min, max }
@@ -39,17 +41,23 @@ impl Limits {
         })
     }
 
+    /// The low end of the range: the most negative pan in camera sign,
+    /// the lowest tilt, or the widest zoom. Above [`Limits::max`] only for an inverted
+    /// range made with [`Limits::new`].
     #[must_use]
     pub const fn min(self) -> f64 {
         self.min
     }
 
+    /// The high end of the range. Below [`Limits::min`] only for an
+    /// inverted range made with [`Limits::new`].
     #[must_use]
     pub const fn max(self) -> f64 {
         self.max
     }
 
-    /// `v` held inside the range. Never panics; NaN becomes `min`.
+    /// `v` held inside the range. Never panics; NaN becomes `min`. On an
+    /// inverted range every `v`, NaN included, becomes `max`.
     #[must_use]
     pub fn clamp(self, v: f64) -> f64 {
         v.max(self.min).min(self.max)
@@ -70,8 +78,14 @@ pub struct Rig {
     pub tilt: f64,
     /// The camera's zoom units (0..100 on the Tiny 2 Lite).
     pub zoom: f64,
+    /// How far the camera pans, in degrees, camera sign. `0..=0` for a
+    /// camera that cannot pan.
     pub pan_limits: Limits,
+    /// How far the camera tilts, in degrees, positive up. `0..=0` for a
+    /// camera that cannot tilt.
     pub tilt_limits: Limits,
+    /// The camera's zoom range, in its own units; [`Limits::min`] is the
+    /// widest view. `0..=0` for a camera that cannot zoom.
     pub zoom_limits: Limits,
     /// Which way positive pan turns the camera.
     pub pan_direction: PanDirection,
@@ -135,8 +149,12 @@ impl Fov {
 /// Held input, each axis -1..=1 as a fraction of top speed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Stick {
+    /// Turn right (positive) or left (negative), in view terms whatever
+    /// the camera's [`PanDirection`].
     pub right: f64,
+    /// Tilt up (positive) or down (negative).
     pub up: f64,
+    /// Zoom in (positive) or out (negative).
     pub zoom_in: f64,
 }
 
@@ -156,8 +174,10 @@ impl Stick {
 /// New targets to send after a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Targets {
-    /// Pan and tilt in degrees, camera sign.
+    /// Pan and tilt in degrees, camera sign, or `None` when neither
+    /// moved. Both are sent together, as one pan/tilt control holds both.
     pub pan_tilt: Option<(f64, f64)>,
+    /// Zoom in the camera's units, or `None` when zoom did not move.
     pub zoom: Option<f64>,
 }
 
@@ -194,6 +214,8 @@ impl Motion {
         motion
     }
 
+    /// Where the model believes the camera points, and its limits. Each
+    /// position is inside its limits.
     #[must_use]
     pub fn rig(&self) -> &Rig {
         &self.rig
@@ -236,6 +258,8 @@ impl Motion {
         }
     }
 
+    /// The held input, as [`Motion::set_stick`] stored it: each axis
+    /// within -1..=1, with non-finite input replaced by 0.
     #[must_use]
     pub fn stick(&self) -> Stick {
         self.stick

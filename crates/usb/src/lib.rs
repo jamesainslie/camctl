@@ -14,6 +14,8 @@
 //!
 //! macOS only: device matching relies on IOKit location IDs.
 
+#![warn(missing_docs)]
+
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -30,15 +32,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum UsbError {
+    /// The system would not list USB devices.
     #[error("USB enumeration failed")]
     List(#[source] nusb::Error),
+    /// The camera was listed but could not be opened, for example
+    /// because it was unplugged in between or the system refused access.
     #[error("could not open the camera")]
     Open(#[source] nusb::Error),
     /// No UVC camera with this identity is connected.
     #[error("{0} is not on the bus")]
     NotFound(UsbIdentity),
+    /// The camera opened but its active configuration descriptor could
+    /// not be read, for example because it is unconfigured.
     #[error("could not read the active configuration")]
     Configuration(#[source] nusb::ActiveConfigurationError),
+    /// The configuration descriptor was read but is not a UVC camera's
+    /// that camctl can parse.
     #[error(transparent)]
     Parse(#[from] camctl_uvc::ParseError),
 }
@@ -46,12 +55,21 @@ pub enum UsbError {
 /// A UVC camera found on the bus, not yet opened.
 #[derive(Debug, Clone)]
 pub struct CameraInfo {
+    /// USB vendor ID (`idVendor`), such as `0x3564` for OBSBOT.
     pub vendor_id: u16,
+    /// USB product ID (`idProduct`), assigned by the vendor.
     pub product_id: u16,
     /// IOKit location ID: stable per port, distinguishes identical cameras.
     pub location_id: u32,
+    /// The manufacturer string descriptor, or `None` when the device
+    /// reports none.
     pub manufacturer: Option<String>,
+    /// The product string descriptor, or `None` when the device reports
+    /// none; see [`CameraInfo::name`] for a name that is always there.
     pub product: Option<String>,
+    /// The serial number string descriptor, or `None` when the device
+    /// reports none. Informational only: [`CameraInfo::identity`], not
+    /// the serial, is what tells cameras apart.
     pub serial: Option<String>,
     info: nusb::DeviceInfo,
 }
@@ -73,7 +91,8 @@ impl CameraInfo {
         }
     }
 
-    /// Open the camera and parse its configuration descriptor.
+    /// Open the camera and parse its configuration descriptor. Blocking;
+    /// call it off the UI thread.
     pub fn open(&self) -> Result<Camera<UsbTransport>, UsbError> {
         let device = self.info.open().wait().map_err(UsbError::Open)?;
         let topology = read_topology(&device)?;
@@ -113,7 +132,8 @@ fn read_topology(device: &nusb::Device) -> Result<Topology, UsbError> {
 }
 
 /// Every connected device with a UVC video control interface, in a
-/// stable order (by USB location).
+/// stable order (by USB location). Blocking: it asks IOKit for the device
+/// list, so call it off the UI thread.
 pub fn list_cameras() -> Result<Vec<CameraInfo>, UsbError> {
     let devices = nusb::list_devices().wait().map_err(UsbError::List)?;
     let mut cameras: Vec<CameraInfo> = devices
@@ -136,6 +156,11 @@ pub fn list_cameras() -> Result<Vec<CameraInfo>, UsbError> {
 }
 
 /// [`Transport`] over an opened `nusb` device.
+///
+/// Each transfer blocks the calling thread until the camera answers or
+/// 500 ms pass, which is reported as [`TransportError::Timeout`]. The
+/// device stays open, and exclusively so when macOS allows it (see the
+/// crate docs), until the transport is dropped.
 pub struct UsbTransport {
     device: nusb::Device,
     timeout: Duration,
