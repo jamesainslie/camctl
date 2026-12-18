@@ -52,6 +52,7 @@ fn ran() -> CliTier {
             ),
             test("two_cameras", TestResult::Ignored, "needs a second camera"),
         ],
+        recovery: None,
     }
 }
 
@@ -116,6 +117,7 @@ fn a_cli_run_that_failed_without_a_failed_test_says_so() {
         success: false,
         status: "exit status: 101".to_owned(),
         tests: Vec::new(),
+        recovery: None,
     };
     let md = markdown(&env(), &broken, &AppTier::NotRun("x".to_owned()));
     assert!(
@@ -171,4 +173,61 @@ fn the_summary_counts_both_tiers() {
 fn cells_keep_tables_intact() {
     assert_eq!(cell("a | b\nc\r\n"), "a \\| b<br>c");
     assert_eq!(cell(""), "");
+}
+
+#[test]
+fn a_test_that_said_hw_skip_is_counted_as_skipped() {
+    let cli = CliTier::Ran {
+        success: true,
+        status: "exit status: 0".to_owned(),
+        tests: vec![
+            test("pick_apart", TestResult::Skipped, "needs a second camera"),
+            test("lists", TestResult::Passed, "camctl list took 0.4 s"),
+        ],
+        recovery: None,
+    };
+    let md = markdown(&env(), &cli, &AppTier::NotRun("x".to_owned()));
+    assert!(
+        md.contains("| pick_apart | skipped | needs a second camera |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| lists | pass | camctl list took 0.4 s |"),
+        "{md}"
+    );
+    assert_eq!(
+        tally(&cli, &AppTier::NotRun(String::new())),
+        Tally {
+            passed: 1,
+            failed: 0,
+            skipped: 1
+        }
+    );
+}
+
+#[test]
+fn a_recovery_gets_a_row_of_its_own() {
+    let with = |restored: bool| CliTier::Ran {
+        success: false,
+        status: "signal: 2 (SIGINT)".to_owned(),
+        tests: vec![test("zoom_moves", TestResult::Failed, "did not finish")],
+        recovery: Some(Recovery {
+            restored,
+            detail: "put back from target/hardware-snapshot.json".to_owned(),
+        }),
+    };
+    let md = markdown(&env(), &with(true), &AppTier::NotRun("x".to_owned()));
+    assert!(
+        md.contains("| restore_from_snapshot (recovery) | pass | put back from target/hardware-snapshot.json |"),
+        "{md}"
+    );
+    let md = markdown(&env(), &with(false), &AppTier::NotRun("x".to_owned()));
+    assert!(
+        md.contains("| restore_from_snapshot (recovery) | fail |"),
+        "{md}"
+    );
+    assert_eq!(
+        tally(&with(false), &AppTier::NotRun(String::new())).failed,
+        2
+    );
 }

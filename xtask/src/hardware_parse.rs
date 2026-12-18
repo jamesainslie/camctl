@@ -13,6 +13,9 @@ pub enum TestResult {
     Passed,
     Failed,
     Ignored,
+    /// It passed, but said with an `hw-skip:` line that its check did not
+    /// apply to this camera or setup.
+    Skipped,
 }
 
 /// One test from libtest's output.
@@ -20,12 +23,19 @@ pub enum TestResult {
 pub struct TestRun {
     pub name: String,
     pub result: TestResult,
-    /// Why it failed (its panic message) or was ignored; empty otherwise.
+    /// Why it failed (its panic message), was ignored or skipped, and for
+    /// a test that passed or skipped, its `hw-note:` lines.
     pub detail: String,
 }
 
 /// The most lines of a failure's output kept as its detail.
 const DETAIL_LINES: usize = 12;
+
+/// What a hardware test prints to say what it saw.
+const NOTE: &str = "hw-note:";
+
+/// What a hardware test prints to say its check did not apply.
+const SKIP: &str = "hw-skip:";
 
 /// A status libtest prints after `test NAME ... `, with the ignore reason.
 fn status(text: &str) -> Option<(TestResult, String)> {
@@ -40,14 +50,48 @@ fn status(text: &str) -> Option<(TestResult, String)> {
     }
 }
 
+/// Whether `line` heads the captured output libtest prints after the
+/// results (`--show-output` for passing tests, always for failures).
+fn heads_outputs(line: &str) -> bool {
+    matches!(line.trim_end(), "successes:" | "failures:")
+}
+
+/// Whether `line` is libtest's `running N tests`, which starts a test
+/// binary's results.
+fn starts_binary(line: &str) -> bool {
+    line.strip_prefix("running ")
+        .and_then(|rest| {
+            rest.strip_suffix(" tests")
+                .or_else(|| rest.strip_suffix(" test"))
+        })
+        .is_some_and(|n| n.parse::<usize>().is_ok())
+}
+
 /// The tests in libtest's human output (`cargo test`, one thread), in the
 /// order they ran. A test whose result never came, because the test
 /// binary died under it, counts as failed. A failed test's detail is its
-/// captured output, the panic message first.
+/// captured output, the panic message first. A test that passed with an
+/// `hw-skip:` line in its output (shown with `--show-output`) counts as
+/// skipped, its reasons its detail; the `hw-note:` lines of a test that
+/// passed or skipped follow.
 pub fn libtest(out: &str) -> Vec<TestRun> {
     let mut runs: Vec<TestRun> = Vec::new();
     let mut pending: Option<String> = None;
+    // Past the results, captured output may hold anything, results-like
+    // lines included, until the next test binary starts.
+    let mut in_results = true;
     for line in out.lines() {
+        if pending.is_none() && heads_outputs(line) {
+            in_results = false;
+            continue;
+        }
+        if starts_binary(line) {
+            in_results = true;
+            continue;
+        }
+        if !in_results {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("test ")
             && let Some((name, tail)) = rest.split_once(" ... ")
         {
@@ -81,29 +125,73 @@ pub fn libtest(out: &str) -> Vec<TestRun> {
         });
     }
     for run in &mut runs {
-        if run.result == TestResult::Failed
-            && run.detail.is_empty()
-            && let Some(output) = failure_output(out, &run.name)
-        {
-            run.detail = output;
+        match run.result {
+            TestResult::Failed if run.detail.is_empty() => {
+                if let Some(output) = failure_output(out, &run.name) {
+                    run.detail = output;
+                }
+            }
+            TestResult::Passed => {
+                let said = captured(out, &run.name).unwrap_or_default();
+                let tagged = |tag: &str| -> Vec<&str> {
+                    said.iter()
+                        .filter_map(|l| l.strip_prefix(tag))
+                        .map(str::trim)
+                        .collect()
+                };
+                let mut detail = tagged(SKIP);
+                if !detail.is_empty() {
+                    run.result = TestResult::Skipped;
+                }
+                detail.extend(tagged(NOTE));
+                run.detail = detail.join("\n");
+            }
+            _ => {}
         }
     }
     runs
 }
 
-/// The output libtest captured for the failed test `name`, from its
-/// `---- NAME stdout ----` section.
-fn failure_output(out: &str, name: &str) -> Option<String> {
-    let header = format!("---- {name} stdout ----");
-    let mut lines = out.lines().skip_while(|l| l.trim() != header);
+/// The lines, trimmed, libtest captured for test `name`, from its
+/// `---- NAME stdout ----` section (`stderr` where it splits them).
+fn captured<'o>(out: &'o str, name: &str) -> Option<Vec<&'o str>> {
+    let headers = [
+        format!("---- {name} stdout ----"),
+        format!("---- {name} stderr ----"),
+    ];
+    let mut lines = out
+        .lines()
+        .skip_while(|l| !headers.iter().any(|h| l.trim() == h));
     lines.next()?;
-    let kept: Vec<&str> = lines
-        .take_while(|l| !l.starts_with("---- ") && l.trim() != "failures:")
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("note: run with `RUST_BACKTRACE"))
+    Some(
+        lines
+            .take_while(|l| !l.starts_with("---- ") && !heads_outputs(l))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+/// The output libtest captured for the failed test `name`, the backtrace
+/// hint left out.
+fn failure_output(out: &str, name: &str) -> Option<String> {
+    let kept: Vec<&str> = captured(out, name)?
+        .into_iter()
+        .filter(|l| !l.starts_with("note: run with `RUST_BACKTRACE"))
         .take(DETAIL_LINES)
         .collect();
     (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
+/// The 1-minute load average from `sysctl -n vm.loadavg`, which prints
+/// `{ 1m 5m 15m }`.
+pub fn load_average(out: &str) -> Option<f64> {
+    out.trim()
+        .trim_start_matches('{')
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Whether `text` matches `pattern` as a whole, where `*` matches any run
@@ -336,27 +424,107 @@ pub fn cameras(json: &str) -> Result<Vec<Listed>> {
 }
 
 /// The Tiny 2 Lite's USB vendor and product IDs.
-pub const TINY_2_LITE: &str = "3564:fef9";
+pub const TINY_2_LITE: (&str, &str) = ("3564", "fef9");
 
-/// The camera a `-c` selector picks, as camctl picks it: an index, a
-/// `VID:PID`, a `0x` location, a whole name, or part of a name, in any
-/// case. Without a selector, the first Tiny 2 Lite.
-pub fn select<'a>(cams: &'a [Listed], selector: Option<&str>) -> Option<&'a Listed> {
-    let s = selector.unwrap_or(TINY_2_LITE).trim().to_lowercase();
-    if let Ok(index) = s.parse::<usize>() {
-        return cams.iter().find(|c| c.index == index);
+/// The variable naming the camera, as a `-c` selector.
+pub const CAMERA_VAR: &str = "CAMCTL_HW_CAMERA";
+
+/// The `-c` selector for every camctl call and the camera it picks:
+/// `chosen` (from [`CAMERA_VAR`]) as given, or else the location of the
+/// first Tiny 2 Lite, which no other camera shares. Its IDs would not do:
+/// camctl refuses them when two Tiny 2 Lites are connected.
+pub fn choose<'a>(cams: &'a [Listed], chosen: Option<&str>) -> Result<(String, &'a Listed)> {
+    if let Some(selector) = chosen.map(str::trim).filter(|s| !s.is_empty()) {
+        let camera =
+            select(cams, selector).with_context(|| format!("{CAMERA_VAR}={selector:?}"))?;
+        return Ok((selector.to_owned(), camera));
     }
-    if let Some((vid, pid)) = s.split_once(':') {
-        return cams.iter().find(|c| {
-            c.vendor_id.eq_ignore_ascii_case(vid) && c.product_id.eq_ignore_ascii_case(pid)
-        });
+    let (vid, pid) = TINY_2_LITE;
+    if cams.is_empty() {
+        anyhow::bail!("no UVC camera is connected: connect an OBSBOT Tiny 2 Lite ({vid}:{pid})");
     }
-    if s.starts_with("0x") {
-        return cams.iter().find(|c| c.location.eq_ignore_ascii_case(&s));
+    let camera = cams
+        .iter()
+        .find(|c| c.vendor_id.eq_ignore_ascii_case(vid) && c.product_id.eq_ignore_ascii_case(pid))
+        .with_context(|| {
+            let all: Vec<String> = cams.iter().map(ToString::to_string).collect();
+            format!(
+                "no OBSBOT Tiny 2 Lite ({vid}:{pid}) is connected; the cameras are {}. Connect one, or name another camera with {CAMERA_VAR}",
+                all.join(", ")
+            )
+        })?;
+    Ok((camera.location.clone(), camera))
+}
+
+/// Exactly four hex digits, as camctl reads a USB ID.
+fn hex4(text: &str) -> Option<u16> {
+    (text.len() == 4 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u16::from_str_radix(text, 16).ok())
+        .flatten()
+}
+
+/// `0x` (or `0X`) and one to eight hex digits, as camctl reads a location.
+fn location(text: &str) -> Option<u32> {
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .filter(|hex| (1..=8).contains(&hex.len()))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+}
+
+/// The camera `selector` picks, by camctl's rules (`crates/cli/src/select.rs`):
+/// all digits an index, `VID:PID` in four hex digits each, `0x` and a
+/// location, or else part of the name in any case, a whole name winning
+/// over longer names containing it. None matching, or several, is an
+/// error, as it is for camctl.
+pub fn select<'a>(cams: &'a [Listed], selector: &str) -> Result<&'a Listed> {
+    let text = selector.trim();
+    if text.is_empty() {
+        anyhow::bail!("give an index, part of a name, VID:PID or a location");
     }
-    cams.iter()
-        .find(|c| c.name.to_lowercase() == s)
-        .or_else(|| cams.iter().find(|c| c.name.to_lowercase().contains(&s)))
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| cams.get(i))
+            .with_context(|| format!("no camera {text}"));
+    }
+    let ids = text
+        .split_once(':')
+        .and_then(|(v, p)| Some((hex4(v)?, hex4(p)?)));
+    let at = location(text);
+    let lower = text.to_lowercase();
+    let mut found: Vec<&Listed> = cams
+        .iter()
+        .filter(|c| match (ids, at) {
+            (Some(ids), _) => {
+                (hex4(&c.vendor_id), hex4(&c.product_id)) == (Some(ids.0), Some(ids.1))
+            }
+            (None, Some(at)) => location(&c.location) == Some(at),
+            (None, None) => c.name.to_lowercase().contains(&lower),
+        })
+        .collect();
+    if ids.is_none() && at.is_none() {
+        let whole: Vec<&Listed> = found
+            .iter()
+            .copied()
+            .filter(|c| c.name.to_lowercase() == lower)
+            .collect();
+        if !whole.is_empty() {
+            found = whole;
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!("no camera matches {text}"),
+        several => {
+            let all: Vec<String> = several.iter().map(ToString::to_string).collect();
+            anyhow::bail!(
+                "{text} matches {} cameras ({}); pick one by index or location",
+                several.len(),
+                all.join(", ")
+            )
+        }
+    }
 }
 
 /// A moment as `YYYY-MM-DD HH:MM UTC (HH:MM ET)`, with the date on both

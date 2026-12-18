@@ -9,7 +9,8 @@ use crate::hardware_parse::{TestResult, TestRun};
 
 /// Tier 1, as the report and the terminal show it. xtask adds its job
 /// limit (`-j`) when it runs it.
-pub const TIER1: &str = "cargo test -p camctl-cli --test hardware -- --ignored --test-threads=1";
+pub const TIER1: &str =
+    "cargo test -p camctl-cli --test hardware -- --ignored --test-threads=1 --show-output";
 
 /// Where and on what the checks ran.
 #[derive(Debug)]
@@ -39,7 +40,20 @@ pub enum CliTier {
         /// Its exit status, as shown.
         status: String,
         tests: Vec<TestRun>,
+        /// How the camera was put back, when the run stopped without
+        /// doing so itself.
+        recovery: Option<Recovery>,
     },
+}
+
+/// Putting the camera back from tier 1's snapshot after a run that left
+/// it changed.
+#[derive(Debug)]
+pub struct Recovery {
+    /// Whether it worked: the restore test passed and the snapshot is gone.
+    pub restored: bool,
+    /// What happened, and how to retry when it did not work.
+    pub detail: String,
 }
 
 /// How the app tier went.
@@ -70,12 +84,13 @@ impl Tally {
 
 /// The CLI tier's rows: check, result, evidence. A `cargo test` that
 /// failed with no failed test (it did not build, or the binary died)
-/// gets a row of its own.
+/// gets a row of its own, and so does putting the camera back after it.
 fn cli_rows(cli: &CliTier) -> Vec<(String, Verdict, String)> {
     let CliTier::Ran {
         success,
         status,
         tests,
+        recovery,
     } = cli
     else {
         return Vec::new();
@@ -86,7 +101,7 @@ fn cli_rows(cli: &CliTier) -> Vec<(String, Verdict, String)> {
             let verdict = match t.result {
                 TestResult::Passed => Verdict::Pass,
                 TestResult::Failed => Verdict::Fail,
-                TestResult::Ignored => Verdict::Skipped,
+                TestResult::Ignored | TestResult::Skipped => Verdict::Skipped,
             };
             (t.name.clone(), verdict, t.detail.clone())
         })
@@ -96,6 +111,17 @@ fn cli_rows(cli: &CliTier) -> Vec<(String, Verdict, String)> {
             "cargo test".to_owned(),
             Verdict::Fail,
             format!("cargo test failed ({status}); its output above the report says why"),
+        ));
+    }
+    if let Some(recovery) = recovery {
+        rows.push((
+            "restore_from_snapshot (recovery)".to_owned(),
+            if recovery.restored {
+                Verdict::Pass
+            } else {
+                Verdict::Fail
+            },
+            recovery.detail.clone(),
         ));
     }
     rows

@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 
@@ -42,6 +44,8 @@ struct Fake {
     pid: Option<u32>,
     wakeups: Vec<u64>,
     broken_log: bool,
+    /// The Mac is under load, as a busy developer machine is.
+    busy: bool,
     calls: Vec<&'static str>,
 }
 
@@ -72,7 +76,22 @@ impl Evidence for Fake {
         self.calls.push("wakeups");
         Ok(self.wakeups.clone())
     }
+
+    fn load(&mut self) -> Result<Load> {
+        self.calls.push("load");
+        Ok(if self.busy { BUSY } else { IDLE })
+    }
 }
+
+const IDLE: Load = Load {
+    one_minute: 1.5,
+    cores: 8,
+};
+
+const BUSY: Load = Load {
+    one_minute: 237.0,
+    cores: 8,
+};
 
 const GROUPS: &[Group] = &[
     Group {
@@ -316,15 +335,16 @@ fn wakeups_need_the_app() {
 
 #[test]
 fn few_wakeups_pass() {
-    let f = wakeups_finding(&[100, 100, 101, 101, 101, 101]);
+    let f = wakeups_finding(&[100, 100, 101, 101, 101, 101], &Ok(IDLE));
     assert_eq!(f.verdict, Some(true));
     assert!(f.text.contains("1 idle wakeup in 10 s"), "{}", f.text);
     assert!(f.text.contains("0, 1, 0, 0, 0"), "{}", f.text);
+    assert!(f.text.contains("load 1.5 on 8 cores"), "{}", f.text);
 }
 
 #[test]
 fn a_regular_two_second_wakeup_is_flagged_for_the_tester() {
-    let f = wakeups_finding(&[100, 101, 102, 103, 104, 105]);
+    let f = wakeups_finding(&[100, 101, 102, 103, 104, 105], &Ok(IDLE));
     assert_eq!(f.verdict, None);
     assert!(f.text.contains("5 idle wakeups in 10 s"), "{}", f.text);
     assert!(f.text.contains("every 2 s"), "{}", f.text);
@@ -332,7 +352,47 @@ fn a_regular_two_second_wakeup_is_flagged_for_the_tester() {
 
 #[test]
 fn too_few_samples_decide_nothing() {
-    assert_eq!(wakeups_finding(&[100]).verdict, None);
+    assert_eq!(wakeups_finding(&[100], &Ok(IDLE)).verdict, None);
+}
+
+#[test]
+fn few_wakeups_on_a_busy_mac_are_for_the_tester() {
+    // top reads idle wakeups as 0 under heavy load, whatever the app does.
+    let f = wakeups_finding(&[100, 100, 100, 100, 100, 100], &Ok(BUSY));
+    assert_eq!(f.verdict, None);
+    assert!(f.text.contains("load 237.0 on 8 cores"), "{}", f.text);
+    assert!(f.text.contains("Activity Monitor"), "{}", f.text);
+}
+
+#[test]
+fn a_load_over_a_quarter_of_the_cores_is_busy() {
+    let load = |one_minute: f64, cores: usize| Load { one_minute, cores };
+    assert!(!load(2.0, 8).busy());
+    assert!(load(2.1, 8).busy());
+    assert!(load(1.0, 1).busy());
+    assert!(!load(0.2, 1).busy());
+}
+
+#[test]
+fn an_unknown_load_leaves_the_wakeups_to_the_tester() {
+    let f = wakeups_finding(&[100, 100, 100, 100, 100, 100], &Err(anyhow!("no sysctl")));
+    assert_eq!(f.verdict, None);
+    assert!(f.text.contains("no sysctl"), "{}", f.text);
+}
+
+#[test]
+fn a_busy_mac_sends_the_wakeup_step_to_the_tester() {
+    let mut fake = Fake {
+        pid: Some(9),
+        wakeups: vec![100; 6],
+        busy: true,
+        ..Fake::default()
+    };
+    let (out, said) = run(&[HIDDEN], &["", "", "p"], &mut fake);
+    assert_eq!(out[0].verdict, Verdict::Pass);
+    assert_eq!(out[0].by, By::Tester);
+    assert!(said.contains("load 237.0"), "{said}");
+    assert!(fake.calls.contains(&"load"));
 }
 
 #[expect(
@@ -495,8 +555,222 @@ fn the_tier_1_command_is_the_one_the_report_shows() {
 }
 
 #[test]
-fn camctl_calls_name_the_camera() {
-    assert_eq!(selector(None), "3564:fef9");
-    assert_eq!(selector(Some("  ")), "3564:fef9");
-    assert_eq!(selector(Some("tiny")), "tiny");
+fn tier_1_shows_the_output_of_passing_tests() {
+    // Without it, a passing test's hw-skip: and hw-note: lines are lost.
+    assert!(TIER1_ARGS.contains(&"--show-output"));
+    assert!(RESTORE_ARGS.contains(&"--show-output"));
+}
+
+#[test]
+fn the_restore_runs_only_the_snapshot_test() {
+    let args = RESTORE_ARGS.join(" ");
+    assert!(
+        args.starts_with(
+            "test -p camctl-cli --test hardware -- --ignored --exact restore_from_snapshot --test-threads=1"
+        ),
+        "{args}"
+    );
+}
+
+/// A directory of its own for one test, empty.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("xtask-hardware-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const PASSED: &str = "running 1 test\ntest lists ... ok\n\ntest result: ok. 1 passed\n";
+const CUT_SHORT: &str = "running 2 tests\ntest lists ... ok\ntest zoom_moves ... ";
+const RESTORED: &str = "running 1 test\ntest restore_from_snapshot ... ok\n\nsuccesses:\n\n---- restore_from_snapshot stdout ----\nhw-note: put back pan 3 tilt -2 zoom 40\n\nsuccesses:\n    restore_from_snapshot\n";
+const NOT_RESTORED: &str = "running 1 test\ntest restore_from_snapshot ... FAILED\n\nfailures:\n\n---- restore_from_snapshot stdout ----\nthread 'restore_from_snapshot' panicked at x.rs:1:1:\ncamera did not answer\n\nfailures:\n    restore_from_snapshot\n";
+
+fn ran(success: bool, out: &str) -> CargoRun {
+    CargoRun {
+        success,
+        status: if success {
+            "exit status: 0"
+        } else {
+            "signal: 2 (SIGINT)"
+        }
+        .to_owned(),
+        out: out.to_owned(),
+    }
+}
+
+/// Run the CLI tier with cargo's runs scripted; returns the tier and
+/// each call's arguments and snapshot variable.
+fn cli(
+    snapshot: &Path,
+    mut runs: VecDeque<(CargoRun, bool)>,
+) -> (Result<CliTier>, Vec<(String, String)>) {
+    let mut calls = Vec::new();
+    let tier = run_cli(
+        &mut |args: &[&str], envs: &[(&str, &str)]| {
+            let var = envs
+                .iter()
+                .find(|(k, _)| *k == SNAPSHOT_VAR)
+                .map(|(_, v)| (*v).to_owned())
+                .unwrap_or_default();
+            calls.push((args.join(" "), var));
+            let (run, remove) = runs.pop_front().ok_or_else(|| anyhow!("no more runs"))?;
+            if remove {
+                let _ = fs::remove_file(snapshot);
+            }
+            Ok(run)
+        },
+        snapshot,
+    );
+    (tier, calls)
+}
+
+#[test]
+fn tier_1_is_told_where_to_keep_its_snapshot() {
+    let dir = scratch("told");
+    let snapshot = dir.join("hardware-snapshot.json");
+    let (tier, calls) = cli(&snapshot, VecDeque::from([(ran(true, PASSED), false)]));
+    let CliTier::Ran {
+        success,
+        tests,
+        recovery,
+        ..
+    } = tier.unwrap()
+    else {
+        panic!("tier 1 did not run");
+    };
+    assert!(success);
+    assert_eq!(tests.len(), 1);
+    assert!(recovery.is_none());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, TIER1_ARGS.join(" "));
+    assert_eq!(calls[0].1, snapshot.display().to_string());
+}
+
+#[test]
+fn a_failed_run_that_left_a_snapshot_is_put_back() {
+    let dir = scratch("put-back");
+    let snapshot = dir.join("hardware-snapshot.json");
+    fs::write(&snapshot, "{}").unwrap();
+    let (tier, calls) = cli(
+        &snapshot,
+        VecDeque::from([(ran(false, CUT_SHORT), false), (ran(true, RESTORED), true)]),
+    );
+    let CliTier::Ran { recovery, .. } = tier.unwrap() else {
+        panic!("tier 1 did not run");
+    };
+    let recovery = recovery.expect("a recovery");
+    assert!(recovery.restored, "{recovery:?}");
+    assert!(
+        recovery.detail.contains(&snapshot.display().to_string()),
+        "{}",
+        recovery.detail
+    );
+    assert!(
+        recovery.detail.contains("put back pan 3 tilt -2 zoom 40"),
+        "{}",
+        recovery.detail
+    );
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0, RESTORE_ARGS.join(" "));
+    assert_eq!(calls[1].1, snapshot.display().to_string());
+}
+
+#[test]
+fn a_restore_that_fails_says_how_to_retry() {
+    let dir = scratch("retry");
+    let snapshot = dir.join("hardware-snapshot.json");
+    fs::write(&snapshot, "{}").unwrap();
+    let (tier, _) = cli(
+        &snapshot,
+        VecDeque::from([
+            (ran(false, CUT_SHORT), false),
+            (ran(false, NOT_RESTORED), false),
+        ]),
+    );
+    let CliTier::Ran { recovery, .. } = tier.unwrap() else {
+        panic!("tier 1 did not run");
+    };
+    let recovery = recovery.expect("a recovery");
+    assert!(!recovery.restored);
+    let detail = &recovery.detail;
+    assert!(detail.contains("camera did not answer"), "{detail}");
+    assert!(
+        detail.contains(&format!("{SNAPSHOT_VAR}={}", snapshot.display())),
+        "{detail}"
+    );
+    assert!(detail.contains("restore_from_snapshot"), "{detail}");
+}
+
+#[test]
+fn a_restore_that_passes_but_keeps_the_snapshot_has_not_put_it_back() {
+    let dir = scratch("kept");
+    let snapshot = dir.join("hardware-snapshot.json");
+    fs::write(&snapshot, "{}").unwrap();
+    let (tier, _) = cli(
+        &snapshot,
+        VecDeque::from([(ran(false, CUT_SHORT), false), (ran(true, RESTORED), false)]),
+    );
+    let CliTier::Ran { recovery, .. } = tier.unwrap() else {
+        panic!("tier 1 did not run");
+    };
+    assert!(!recovery.expect("a recovery").restored);
+}
+
+#[test]
+fn a_failed_run_without_a_snapshot_needs_no_restore() {
+    let dir = scratch("none");
+    let snapshot = dir.join("hardware-snapshot.json");
+    let (tier, calls) = cli(&snapshot, VecDeque::from([(ran(false, CUT_SHORT), false)]));
+    let CliTier::Ran { recovery, .. } = tier.unwrap() else {
+        panic!("tier 1 did not run");
+    };
+    assert!(recovery.is_none());
+    assert_eq!(calls.len(), 1);
+}
+
+#[test]
+fn a_passing_run_is_not_restored() {
+    // A passing run puts the camera back itself; the snapshot is its own.
+    let dir = scratch("passing");
+    let snapshot = dir.join("hardware-snapshot.json");
+    fs::write(&snapshot, "{}").unwrap();
+    let (tier, calls) = cli(&snapshot, VecDeque::from([(ran(true, PASSED), false)]));
+    assert!(tier.is_ok());
+    assert_eq!(calls.len(), 1);
+}
+
+#[test]
+fn a_cargo_that_cannot_run_is_an_error() {
+    let dir = scratch("no-cargo");
+    let (tier, _) = cli(&dir.join("hardware-snapshot.json"), VecDeque::new());
+    assert!(tier.is_err());
+}
+
+#[test]
+fn a_restore_that_cannot_run_is_recorded_not_lost() {
+    let dir = scratch("restore-cannot-run");
+    let snapshot = dir.join("hardware-snapshot.json");
+    fs::write(&snapshot, "{}").unwrap();
+    // Only tier 1's run is scripted, so the restore's cargo fails to run.
+    let (tier, calls) = cli(&snapshot, VecDeque::from([(ran(false, CUT_SHORT), false)]));
+    let CliTier::Ran {
+        tests, recovery, ..
+    } = tier.unwrap()
+    else {
+        panic!("tier 1 did not run");
+    };
+    assert_eq!(tests.len(), 2);
+    let recovery = recovery.expect("a recovery");
+    assert!(!recovery.restored);
+    assert!(
+        recovery.detail.contains("no more runs"),
+        "{}",
+        recovery.detail
+    );
+    assert!(
+        recovery.detail.contains(SNAPSHOT_VAR),
+        "{}",
+        recovery.detail
+    );
+    assert_eq!(calls.len(), 2);
 }
