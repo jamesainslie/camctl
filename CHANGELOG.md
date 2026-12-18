@@ -18,6 +18,23 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   brings what is on the right of the screen into view. A camera that
   cannot mirror its frames is shown as its lens sees it, with controls
   to match.
+- Opening the camera, and rebuilding a stream that stalled, no longer
+  holds up the window: the camera is set up off the main thread, and
+  its USB controls are opened and read on a thread of their own.
+- While the preview is hidden or paused, camctl no longer wakes every
+  two seconds to read the camera's position. It reads it only while
+  the preview streams.
+- When camctl gives up reaching the camera's controls, the bar under
+  the video says why and suggests Reconnect Camera, even if the
+  controls never opened.
+
+### Fixed
+
+- After a pan, tilt or zoom the camera refused, the position readout
+  goes back to where the camera points at once, instead of up to two
+  seconds later.
+- The menu bar icon no longer shows the camera as live after camctl
+  gives up on a stream that sends no video.
 
 ## [0.1.3] - 2026-10-29
 
