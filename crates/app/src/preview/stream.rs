@@ -555,9 +555,9 @@ impl Preview {
             self.set_status(Status::Live, cx);
             trace("first frame");
             // Without a working link the aim waits for the controls.
-            let waking = matches!(self.keeper.sleep_state(), super::Sleep::Waking { .. });
+            let before = self.keeper.sleep_state();
             let fx = self.keeper.first_frame(std::time::Instant::now());
-            if waking && !matches!(self.keeper.sleep_state(), super::Sleep::Waking { .. }) {
+            if super::woke_on_first_frame(before, self.keeper.sleep_state()) {
                 trace("aiming again now the camera is awake");
             }
             let _ = self.run_effects(fx, cx);

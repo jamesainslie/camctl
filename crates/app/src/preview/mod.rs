@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use camctl_capture::Authorization;
 use camctl_core::QueueEvent;
+use camctl_core::pose::Pose;
 use camctl_core::pose_keeper::{Effects, PoseKeeper};
 use camctl_uvc::Control;
 use futures::StreamExt;
@@ -113,6 +114,26 @@ impl EventEmitter<PreviewEvent> for Preview {}
 
 fn trace(step: &str) {
     crate::events::record(step);
+}
+
+/// The remembered pose `PoseKeeper::controls_ready` is sending the camera
+/// back to, for the log, given the sleep state before the call and the
+/// pose remembered after it. A camera that was awake is restored; one
+/// asleep or already waking keeps its own pose. The state after cannot
+/// say: with the stream live the keeper is awake again at once.
+fn restoring(was: Sleep, remembered: Option<Pose>) -> Option<Pose> {
+    if was == Sleep::Awake {
+        remembered
+    } else {
+        None
+    }
+}
+
+/// Whether the first frame woke a camera that was waking, given the sleep
+/// state before and after `PoseKeeper::first_frame`: it aims again then,
+/// even when there is nothing to send.
+fn woke_on_first_frame(before: Sleep, after: Sleep) -> bool {
+    matches!(before, Sleep::Waking { .. }) && after == Sleep::Awake
 }
 
 impl Preview {
@@ -501,5 +522,119 @@ mod status_tests {
             live_change(&Status::Paused("a"), &Status::Paused("b")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use std::time::Instant;
+
+    use camctl_core::motion::{Fov, Limits, PanDirection, Rig, Speeds};
+    use camctl_core::pose::Pose;
+    use camctl_core::pose_keeper::{Link, PoseKeeper};
+
+    use super::{Sleep, restoring, woke_on_first_frame};
+
+    const KEPT: Pose = Pose {
+        pan: 20.0,
+        tilt: -10.0,
+        zoom: 55.0,
+    };
+
+    fn link(can_aim: bool) -> Link {
+        Link {
+            rig: Rig {
+                pan: -12.0,
+                tilt: 4.0,
+                zoom: 30.0,
+                pan_limits: Limits::new(-130.0, 130.0),
+                tilt_limits: Limits::new(-90.0, 90.0),
+                zoom_limits: Limits::new(0.0, 100.0),
+                pan_direction: PanDirection::LeftPositive,
+            },
+            speeds: Speeds {
+                pan: 45.0,
+                tilt: 35.0,
+                zoom: 60.0,
+                ramp_seconds: 0.25,
+            },
+            fov: Fov {
+                horizontal_degrees: 67.2,
+                max_zoom_factor: 4.0,
+            },
+            can_aim,
+            can_zoom: true,
+            sleep_tilt: Some(-80.0),
+        }
+    }
+
+    /// Open the controls the way the preview does, returning what the
+    /// log would say is being restored.
+    fn controls_ready(keeper: &mut PoseKeeper, live: bool) -> Option<Pose> {
+        let was = keeper.sleep_state();
+        let _ = keeper.controls_ready(link(true), live, Instant::now());
+        restoring(was, keeper.remembered())
+    }
+
+    #[test]
+    fn an_awake_camera_with_a_kept_pose_is_restoring_it() {
+        let mut keeper = PoseKeeper::new(Sleep::Awake, Instant::now());
+        keeper.recall(Some(KEPT));
+        assert_eq!(controls_ready(&mut keeper, false), Some(KEPT));
+        assert!(matches!(keeper.sleep_state(), Sleep::Waking { .. }));
+    }
+
+    #[test]
+    fn a_restore_is_noted_even_when_the_stream_is_already_live() {
+        // Live already, the keeper sends the pose and is awake again at
+        // once: the state after says nothing about the restore.
+        let mut keeper = PoseKeeper::new(Sleep::Awake, Instant::now());
+        keeper.recall(Some(KEPT));
+        assert_eq!(controls_ready(&mut keeper, true), Some(KEPT));
+        assert_eq!(keeper.sleep_state(), Sleep::Awake);
+    }
+
+    #[test]
+    fn nothing_is_restored_without_a_kept_pose_or_while_asleep() {
+        let mut fresh = PoseKeeper::new(Sleep::Awake, Instant::now());
+        assert_eq!(controls_ready(&mut fresh, false), None);
+
+        let mut asleep = PoseKeeper::new(Sleep::Asleep { wake_aim: None }, Instant::now());
+        asleep.recall(Some(KEPT));
+        assert_eq!(controls_ready(&mut asleep, false), None);
+    }
+
+    #[test]
+    fn the_first_frame_wakes_a_waking_camera_even_with_nothing_to_send() {
+        // A camera that zooms but cannot aim, woken from camctl's sleep:
+        // the first frame sends nothing, but the camera is awake now.
+        let mut keeper = PoseKeeper::new(
+            Sleep::Asleep {
+                wake_aim: Some((5.0, 5.0)),
+            },
+            Instant::now(),
+        );
+        let _ = keeper.controls_ready(link(false), false, Instant::now());
+        let _ = keeper.wake(Instant::now());
+        let before = keeper.sleep_state();
+        assert!(matches!(before, Sleep::Waking { .. }));
+        let fx = keeper.first_frame(Instant::now());
+        assert!(fx.writes.is_empty(), "nothing to aim or zoom");
+        assert!(woke_on_first_frame(before, keeper.sleep_state()));
+    }
+
+    #[test]
+    fn only_a_waking_camera_wakes_on_the_first_frame() {
+        assert!(!woke_on_first_frame(Sleep::Awake, Sleep::Awake));
+        let waking = Sleep::Waking {
+            aim: Some((1.0, 2.0)),
+            zoom: None,
+        };
+        // No link yet: the aim waits for the controls.
+        assert!(!woke_on_first_frame(waking, waking));
+        assert!(!woke_on_first_frame(
+            Sleep::Asleep { wake_aim: None },
+            Sleep::Awake
+        ));
     }
 }
