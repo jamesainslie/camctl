@@ -487,9 +487,22 @@ impl PoseKeeper {
     /// zoom that rounds to the unit last sent or read is not sent again.
     pub fn send(&mut self, targets: Targets, now: Instant) -> Effects {
         let mut fx = Effects::default();
-        // The user moved it: where they sent it wins over a pose held.
-        self.holding = None;
         self.send_into(targets, &mut fx, now);
+        // The user moved it: where they sent it wins over a pose held, for
+        // each axis that went out. A move too small to send changes
+        // nothing the camera reads back, so it lets go of nothing.
+        if let Some(h) = self.holding.as_mut() {
+            let sent = |control| fx.writes.iter().any(|(c, _)| *c == control);
+            if sent(Control::PanTiltAbsolute) {
+                h.aim = None;
+            }
+            if sent(Control::ZoomAbsolute) {
+                h.zoom = None;
+            }
+            if h.aim.is_none() && h.zoom.is_none() {
+                self.holding = None;
+            }
+        }
         fx
     }
 
@@ -503,9 +516,9 @@ impl PoseKeeper {
             persist: self.remember(),
             ..Effects::default()
         };
-        if self.holding.is_some_and(|h| now >= h.until) {
-            self.holding = None;
-        }
+        // Once the window closes the camera is followed, but a resend the
+        // last read asked for still goes out first.
+        let expired = self.holding.is_some_and(|h| now >= h.until);
         if let Some(h) = self.holding.as_mut()
             && h.resend
             && self.connection == Connection::Up
@@ -520,6 +533,9 @@ impl PoseKeeper {
             }
             // The read waits for this write to settle.
             self.send_into(targets, &mut fx, now);
+        }
+        if expired {
+            self.holding = None;
         }
         if live
             && !ticking
@@ -675,9 +691,6 @@ impl PoseKeeper {
         }
     }
 
-    /// Send the rig's pan and tilt again, and its zoom too if `zoom`, for
-    /// what the camera can do. The zoom goes out even if it went before: a
-    /// camera waking from its own sleep may have dropped it.
     /// Hold the rig's pan and tilt, and its zoom too if `zoom`, as just
     /// sent to a waking camera, against reads for [`RESTORE_WINDOW`] from
     /// `now`. Only what the camera can do is held.
@@ -695,6 +708,9 @@ impl PoseKeeper {
         });
     }
 
+    /// Send the rig's pan and tilt again, and its zoom too if `zoom`, for
+    /// what the camera can do. The zoom goes out even if it went before: a
+    /// camera waking from its own sleep may have dropped it.
     fn resend(&mut self, zoom: bool, fx: &mut Effects, now: Instant) {
         let Some(r) = self.rig().copied() else {
             return;

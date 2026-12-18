@@ -879,31 +879,181 @@ fn a_camera_that_never_gets_there_is_followed_once_the_window_closes() {
 }
 
 #[test]
-fn moving_the_camera_ends_the_restore() {
+fn aiming_lets_go_of_the_aim_but_not_the_zoom() {
     let t0 = Instant::now();
     let mut k = restored(t0);
     let t1 = t0 + Duration::from_millis(200);
     let _ = move_to(&mut k, 5.0, 5.0, t1);
-    // Where the user sent it, or wherever it went, is followed: the old
-    // pose is not forced back.
-    let fx = read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 55);
+    // Where the user aimed, or wherever it went, is followed: the old aim
+    // is not forced back. The zoom they did not touch is still held.
+    let fx = read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 0);
+    assert_eq!(fx.adopted, Some(Control::PanTiltAbsolute));
+    assert_eq!(pan_tilt(&k), (0.0, 0.0));
+    assert_eq!(k.rig().map(|r| r.zoom), Some(55.0));
+    let fx = k.sync_due(t1 + SETTLE + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![zoom(55)]);
+}
+
+#[test]
+fn zooming_lets_go_of_the_zoom_but_not_the_aim() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let t1 = t0 + Duration::from_millis(200);
+    let fx = k.send(
+        Targets {
+            pan_tilt: None,
+            zoom: Some(10.0),
+        },
+        t1,
+    );
+    assert_eq!(fx.writes, vec![zoom(10)]);
+    let fx = read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 10);
+    assert_eq!(fx.adopted, Some(Control::ZoomAbsolute));
+    assert_eq!(pan_tilt(&k), (20.0, -10.0));
+    let fx = k.sync_due(t1 + SETTLE + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0)]);
+}
+
+#[test]
+fn a_zoom_too_small_to_send_keeps_the_zoom_held() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let t1 = t0 + Duration::from_millis(200);
+    // 55.3 rounds to the 55 the restore sent, so nothing goes out.
+    let fx = k.send(
+        Targets {
+            pan_tilt: None,
+            zoom: Some(55.3),
+        },
+        t1,
+    );
+    assert_eq!(fx.writes, vec![]);
+    // The sweep's zoom is not taken for the user's.
+    assert_eq!(read_back(&mut k, t0 + SETTLE, 0.0, 0.0, 0).adopted, None);
+    assert_eq!(k.rig().map(|r| r.zoom), Some(55.0));
+    let fx = k.sync_due(t0 + SETTLE + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+}
+
+#[test]
+fn moving_both_lets_go_of_everything() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    let t1 = t0 + Duration::from_millis(200);
+    let _ = k.send(
+        Targets {
+            pan_tilt: Some((5.0, 5.0)),
+            zoom: Some(10.0),
+        },
+        t1,
+    );
+    let fx = read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 0);
+    assert!(fx.adopted.is_some());
+    assert_eq!(k.sync_due(t1 + SETTLE * 2, true, false).writes, vec![]);
+}
+
+#[test]
+fn only_what_still_disagrees_goes_out_again() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    // The aim arrived; the zoom did not.
+    let fx = read_back(&mut k, t0 + SETTLE, 20.0, -10.0, 0);
+    assert_eq!(fx.adopted, Some(Control::PanTiltAbsolute));
+    let fx = k.sync_due(t0 + SETTLE + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![zoom(55)]);
+}
+
+#[test]
+fn a_resend_due_as_the_window_closes_still_goes_out_once() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    // The last read before the window closes disagrees.
+    let t1 = t0 + RESTORE_WINDOW.saturating_sub(Duration::from_millis(100));
+    assert_eq!(read_back(&mut k, t1, 0.0, 0.0, 0).adopted, None);
+    // The sync after the window still sends it, and gives it time...
+    let t2 = t0 + RESTORE_WINDOW + Duration::from_secs(1);
+    let fx = k.sync_due(t2, true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+    assert_eq!(fx.persist, None);
+    // ...and only then lets the camera be followed wherever it ended.
+    let fx = read_back(&mut k, t2 + SETTLE, 0.0, 0.0, 0);
     assert!(fx.adopted.is_some());
     assert_eq!(pan_tilt(&k), (0.0, 0.0));
-    assert_eq!(k.sync_due(t1 + SETTLE * 2, true, false).writes, vec![]);
+}
+
+#[test]
+fn a_window_that_closes_while_unplugged_holds_again_on_reconnect() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    assert_eq!(read_back(&mut k, t0 + SETTLE, 0.0, 0.0, 0).adopted, None);
+    k.link_lost();
+    // The window closes with the camera gone: nothing can go out.
+    let t1 = t0 + RESTORE_WINDOW + Duration::from_secs(1);
+    assert_eq!(k.sync_due(t1, true, false).writes, vec![]);
+    // Plugged back in, the kept pose is restored and held afresh.
+    let centred = Rig {
+        pan: 0.0,
+        tilt: 0.0,
+        zoom: 0.0,
+        ..rig()
+    };
+    let fx = k.controls_ready(link_at(centred), true, t1);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+    assert_eq!(read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 0).adopted, None);
+    assert_eq!(pan_tilt(&k), (20.0, -10.0));
 }
 
 #[test]
 fn sleeping_ends_the_restore() {
     let t0 = Instant::now();
     let mut k = restored(t0);
-    let _ = k.sleep(t0 + Duration::from_millis(200));
-    let _ = k.wake(t0 + Duration::from_millis(400));
-    // Waking aims at the restored pose once more and waits for a frame.
+    // A resend is due when the user puts the camera to sleep.
+    let t1 = t0 + SETTLE;
+    assert_eq!(read_back(&mut k, t1, 0.0, 0.0, 0).adopted, None);
+    let _ = k.sleep(t1 + Duration::from_millis(100));
+    let _ = k.wake(t1 + Duration::from_millis(200));
+    // Waking aims once and waits for a frame: the old resend is gone.
+    let later = t1 + Duration::from_millis(200) + SETTLE;
+    assert_eq!(k.sync_due(later, true, false).writes, vec![]);
+}
+
+#[test]
+fn reconnecting_holds_the_restore_afresh() {
+    let t0 = Instant::now();
+    let mut k = restored(t0);
+    k.link_lost();
+    let t1 = t0 + Duration::from_secs(1);
+    let centred = Rig {
+        pan: 0.0,
+        tilt: 0.0,
+        zoom: 0.0,
+        ..rig()
+    };
+    let fx = k.controls_ready(link_at(centred), true, t1);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+    assert_eq!(read_back(&mut k, t1 + SETTLE, 0.0, 0.0, 0).adopted, None);
+    let fx = k.sync_due(t1 + SETTLE + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![aim(20.0, -10.0), zoom(55)]);
+}
+
+#[test]
+fn a_camera_that_only_zooms_holds_only_the_zoom() {
+    let t0 = Instant::now();
+    let mut k = PoseKeeper::new(Sleep::Awake, t0);
+    k.recall(Some(KEPT));
+    let _ = k.controls_ready(zoom_only(), false, t0);
+    assert_eq!(k.first_frame(t0).writes, vec![zoom(55)]);
+    let t1 = t0 + SETTLE;
     assert_eq!(
-        k.sync_due(t0 + Duration::from_millis(400) + SETTLE, true, false)
-            .writes,
-        vec![]
+        k.sync_due(t1, true, false).reads,
+        vec![Control::ZoomAbsolute]
     );
+    assert_eq!(
+        k.read(Control::ZoomAbsolute, &Value::Int(0), false).adopted,
+        None
+    );
+    let fx = k.sync_due(t1 + Duration::from_secs(2), true, false);
+    assert_eq!(fx.writes, vec![zoom(55)]);
 }
 
 #[test]
