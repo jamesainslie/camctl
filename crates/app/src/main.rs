@@ -184,7 +184,7 @@ fn choose_camera(unique_id: &str, cx: &mut App) {
 }
 
 /// Replace the preview with a fresh one, which opens the camera to show
-/// now (see `camctl_capture::pick_camera`). The old camera stops first,
+/// now (see `camctl_core::selection::pick_camera`). The old camera stops first,
 /// off the UI thread, so nothing of its state (its controls, position,
 /// dead handles) carries over, except sleep: each camera's is remembered
 /// and handed to the next preview that opens it. `show` brings the window
