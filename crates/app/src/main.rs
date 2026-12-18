@@ -50,6 +50,9 @@ struct Shell {
     preview: Option<(AnyWindowHandle, Entity<Preview>)>,
     status: status_item::StatusItem,
     live_events: Option<Subscription>,
+    /// Keeps the menu's Show or Hide Preview title in step with whether
+    /// the preview window can be seen.
+    window_events: Option<Subscription>,
     /// Screen saver running, screen locked.
     saver: bool,
     locked: bool,
@@ -121,13 +124,35 @@ fn show_preview(cx: &mut App) {
     if !alive {
         if let Some((handle, preview)) = open_preview(cx) {
             adopt_preview(handle, preview, cx);
+            follow_visibility(handle, cx);
         } else {
             let shell = cx.global_mut::<Shell>();
             shell.preview = None;
             shell.live_events = None;
+            shell.window_events = None;
+            shell.status.set_preview_shown(false);
         }
     }
     cx.activate(true);
+}
+
+/// Title the menu's preview item for whether the preview window `handle`
+/// can be seen, now and as that changes. The window outlives the previews
+/// swapped into it, so this follows the window, not a preview.
+fn follow_visibility(handle: AnyWindowHandle, cx: &mut App) {
+    let watched = handle.update(cx, |_, window, cx| {
+        let shown = window.is_visible();
+        let subscription = window.observe_window_visibility(|visibility, _, cx| {
+            if let Some(shell) = cx.try_global::<Shell>() {
+                shell.status.set_preview_shown(visibility.is_visible());
+            }
+        });
+        if let Some(shell) = cx.try_global::<Shell>() {
+            shell.status.set_preview_shown(shown);
+        }
+        subscription
+    });
+    cx.global_mut::<Shell>().window_events = watched.ok();
 }
 
 /// Make `preview` the one the menu bar icon follows.
@@ -519,6 +544,7 @@ fn main() {
                 preview: None,
                 status,
                 live_events: None,
+                window_events: None,
                 saver: false,
                 locked: false,
                 phase: Phase::Running,
