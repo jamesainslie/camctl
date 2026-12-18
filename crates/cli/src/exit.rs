@@ -24,8 +24,13 @@ pub enum Exit {
     /// The camera or the USB link failed: a timeout, a disconnect, an
     /// answer that makes no sense.
     Device,
-    /// Ctrl-C stopped a timed move, after camctl sent the stop.
+    /// Ctrl-C (SIGINT) stopped a timed move, after camctl sent the stop.
     Interrupted,
+    /// SIGTERM stopped a timed move, after camctl sent the stop.
+    Terminated,
+    /// SIGHUP (the terminal closed) stopped a timed move, after camctl
+    /// sent the stop.
+    HungUp,
 }
 
 impl Exit {
@@ -38,7 +43,9 @@ impl Exit {
             Exit::NoCamera => 3,
             Exit::Rejected => 4,
             Exit::Device => 5,
+            Exit::HungUp => 129,
             Exit::Interrupted => 130,
+            Exit::Terminated => 143,
         }
     }
 }
@@ -52,7 +59,9 @@ Exit status:
   3    no camera: nothing connected, or nothing matches --camera
   4    rejected: the camera lacks the control, or the value is out of range or refused
   5    device: the camera or its USB link failed (timeout, disconnect, bad answer)
-  130  interrupted: Ctrl-C during a timed move (camctl sends the stop first)";
+  129  hung up: the terminal closed during a timed move (camctl sends the stop first)
+  130  interrupted: Ctrl-C during a timed move (camctl sends the stop first)
+  143  terminated: SIGTERM during a timed move (camctl sends the stop first)";
 
 /// An error the CLI raises itself, with the exit status it ends with.
 #[derive(Debug, thiserror::Error)]
@@ -79,9 +88,10 @@ pub fn rejected(message: impl Into<String>) -> anyhow::Error {
     fail(Exit::Rejected, message)
 }
 
-/// Ctrl-C stopped the command.
-pub fn interrupted(message: impl Into<String>) -> anyhow::Error {
-    fail(Exit::Interrupted, message)
+/// A signal stopped the command: `exit` is [`Exit::Interrupted`],
+/// [`Exit::Terminated`] or [`Exit::HungUp`].
+pub fn signalled(exit: Exit, message: impl Into<String>) -> anyhow::Error {
+    fail(exit, message)
 }
 
 fn fail(exit: Exit, message: impl Into<String>) -> anyhow::Error {
@@ -164,7 +174,9 @@ mod tests {
             (Exit::NoCamera, 3),
             (Exit::Rejected, 4),
             (Exit::Device, 5),
+            (Exit::HungUp, 129),
             (Exit::Interrupted, 130),
+            (Exit::Terminated, 143),
         ] {
             assert_eq!(exit.code(), code);
             assert!(
@@ -179,7 +191,14 @@ mod tests {
         assert_eq!(exit_for(&usage("bad")), Exit::Usage);
         assert_eq!(exit_for(&no_camera("none")), Exit::NoCamera);
         assert_eq!(exit_for(&rejected("no")), Exit::Rejected);
-        assert_eq!(exit_for(&interrupted("^C")), Exit::Interrupted);
+        assert_eq!(
+            exit_for(&signalled(Exit::Interrupted, "^C")),
+            Exit::Interrupted
+        );
+        assert_eq!(
+            exit_for(&signalled(Exit::Terminated, "TERM")),
+            Exit::Terminated
+        );
     }
 
     #[test]

@@ -1,11 +1,14 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 
 use camctl_core::pose::Pose;
 use camctl_uvc::{Request, RequestCode, TransportError, Value, parse_configuration};
 use clap::error::ErrorKind;
 
 use super::*;
+use crate::commands::Hold;
 use crate::exit::{Exit, exit_for};
 
 // ---- the command line ----------------------------------------------------
@@ -123,6 +126,21 @@ fn set_for_takes_a_duration() {
         parse_error(&["set", "zoom-move", "1,3", "--for", "300"]),
         ErrorKind::ValueValidation
     );
+}
+
+#[test]
+fn a_huge_duration_is_refused_before_anything_is_sent() {
+    let args = [
+        "camctl",
+        "set",
+        "zoom-move",
+        "1,3",
+        "--for",
+        "9300000000000000000s",
+    ];
+    let err = Cli::try_parse_from(args).err().expect("parsed");
+    assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    assert!(err.to_string().contains("longer than an hour"), "{err}");
 }
 
 #[test]
@@ -343,11 +361,14 @@ const PAN_TILT: u16 = 0x0d00;
 const FOCUS: u16 = 0x0600;
 
 /// Answers GETs from a table and records SETs. Anything unanswered, and
-/// any SET to a selector in `refuse`, stalls.
+/// any SET to a selector in `refuse`, stalls. A GET in `silent` times out,
+/// and so do the first `lost_sets` SETs, after the camera took them.
 #[derive(Default)]
 struct Fake {
     answers: HashMap<(RequestCode, u16), Vec<u8>>,
     refuse: HashSet<u16>,
+    silent: HashSet<(RequestCode, u16)>,
+    lost_sets: Cell<usize>,
     sets: RefCell<Vec<(u16, Vec<u8>)>>,
 }
 
@@ -387,6 +408,9 @@ fn pan_tilt(pan: f64, tilt: f64) -> Vec<u8> {
 impl Transport for Fake {
     fn control_in(&self, req: &Request) -> Result<Vec<u8>, TransportError> {
         assert_eq!(req.index & 0xff00, req.index, "interface 0");
+        if self.silent.contains(&(req.code, req.value)) {
+            return Err(TransportError::Timeout);
+        }
         self.answers
             .get(&(req.code, req.value))
             .cloned()
@@ -398,16 +422,60 @@ impl Transport for Fake {
             return Err(TransportError::Stall);
         }
         self.sets.borrow_mut().push((req.value, data.to_vec()));
+        let lost = self.lost_sets.get();
+        if lost > 0 {
+            self.lost_sets.set(lost - 1);
+            return Err(TransportError::Timeout);
+        }
         Ok(())
     }
 }
 
+/// How a fake [`Hold`] behaves: whether its wait runs to the end, the
+/// signal it reports, and whether the wait panics.
+#[derive(Debug, Clone, Copy)]
+struct Script {
+    finish: bool,
+    caught: Option<Exit>,
+    panic: bool,
+}
+
+impl Script {
+    const FINISH: Script = Script {
+        finish: true,
+        caught: None,
+        panic: false,
+    };
+}
+
+/// A [`Hold`] that waits for nothing and logs the waits asked of it.
+struct FakeHold {
+    script: Script,
+    waits: Rc<RefCell<Vec<Duration>>>,
+}
+
+impl Hold for FakeHold {
+    fn wait(&mut self, duration: Duration) -> bool {
+        self.waits.borrow_mut().push(duration);
+        assert!(!self.script.panic, "the wait panicked");
+        self.script.finish
+    }
+
+    fn caught(&self) -> Option<Exit> {
+        self.script
+            .caught
+            .or((!self.script.finish).then_some(Exit::Interrupted))
+    }
+}
+
 /// The result of running `args` against `fake` as camera `identity`, what
-/// it printed, and the waits `--for` asked for.
+/// it printed, the waits `--for` asked for, and how many SETs had gone
+/// out each time signals began to be caught.
 struct Ran {
     result: Result<()>,
     out: String,
     holds: Vec<Duration>,
+    catches: Vec<usize>,
 }
 
 fn run_with(
@@ -417,16 +485,32 @@ fn run_with(
     saved: Option<Pose>,
     finish: bool,
 ) -> Ran {
+    let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), fake);
+    let script = Script {
+        finish,
+        ..Script::FINISH
+    };
+    run_on(&cam, identity, args, saved, script)
+}
+
+fn run_on(
+    cam: &Camera<&Fake>,
+    identity: UsbIdentity,
+    args: &[&str],
+    saved: Option<Pose>,
+    script: Script,
+) -> Ran {
     let cli = parse(args);
     let Command::Camera(command) = cli.command else {
         panic!("{args:?} is not a camera command");
     };
-    let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), fake);
+    let fake: &Fake = cam.transport();
     let selector = cli.camera.as_ref().map(ToString::to_string);
     let mut out = Vec::new();
-    let mut holds = Vec::new();
+    let waits = Rc::new(RefCell::new(Vec::new()));
+    let mut catches = Vec::new();
     let result = drive(
-        &cam,
+        cam,
         identity,
         command,
         &Options {
@@ -436,18 +520,40 @@ fn run_with(
         &mut Io {
             out: &mut out,
             pause: &mut |_| {},
-            hold: &mut |d| {
-                holds.push(d);
-                finish
+            catch: &mut || {
+                catches.push(fake.sets().len());
+                Ok(Box::new(FakeHold {
+                    script,
+                    waits: Rc::clone(&waits),
+                }))
             },
             saved: &|| saved,
         },
     );
+    let holds = waits.borrow().clone();
     Ran {
         result,
         out: String::from_utf8(out).unwrap(),
         holds,
+        catches,
     }
+}
+
+/// The Tiny 2 Lite with the controls in `missing` taken out of its
+/// descriptor.
+fn tiny_without(missing: &[Control]) -> camctl_uvc::Topology {
+    let mut topology = parse_configuration(FIXTURE).unwrap();
+    let terminal = topology.camera_terminal.as_mut().unwrap();
+    let mut bits = terminal.controls.bytes().to_vec();
+    for c in missing {
+        let bit = c.spec().bit;
+        bits[usize::from(bit / 8)] &= !(1 << (bit % 8));
+    }
+    terminal.controls = bits.into();
+    for c in missing {
+        assert!(!topology.supports(*c), "{c:?}");
+    }
+    topology
 }
 
 fn ok(fake: &Fake, args: &[&str]) -> String {
@@ -611,10 +717,21 @@ fn a_timed_move_sends_its_own_stop() {
     );
     ran.result.unwrap();
     assert_eq!(ran.holds, [Duration::from_millis(300)]);
+    // Signals are caught from before the move is sent.
+    assert_eq!(ran.catches, [0]);
     assert_eq!(
         fake.sets(),
         [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
     );
+}
+
+#[test]
+fn a_move_without_a_duration_catches_no_signals() {
+    let fake = Fake::default();
+    let ran = run_with(&fake, TINY, &["set", "zoom-move", "1,3"], None, true);
+    ran.result.unwrap();
+    assert!(ran.catches.is_empty());
+    assert_eq!(fake.sets(), [(ZOOM_MOVE, vec![1, 0, 3])]);
 }
 
 #[test]
@@ -627,8 +744,111 @@ fn an_interrupted_move_still_stops() {
         None,
         false,
     );
-    assert_eq!(exit_for(&ran.result.unwrap_err()), Exit::Interrupted);
+    let err = ran.result.unwrap_err();
+    assert_eq!(exit_for(&err), Exit::Interrupted);
+    assert_eq!(err.to_string(), "interrupted; zoom-move stopped");
     assert_eq!(fake.sets().last(), Some(&(ZOOM_MOVE, vec![0, 0, 3])));
+}
+
+#[test]
+fn a_signal_after_the_wait_is_still_reported_after_the_stop() {
+    for (caught, exit, words) in [
+        (Exit::Interrupted, Exit::Interrupted, "interrupted"),
+        (Exit::Terminated, Exit::Terminated, "terminated"),
+        (Exit::HungUp, Exit::HungUp, "hung up"),
+    ] {
+        let fake = Fake::default();
+        let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), &fake);
+        let script = Script {
+            caught: Some(caught),
+            ..Script::FINISH
+        };
+        let ran = run_on(
+            &cam,
+            TINY,
+            &["set", "zoom-move", "1,3", "--for", "1s"],
+            None,
+            script,
+        );
+        let err = ran.result.unwrap_err();
+        assert_eq!(exit_for(&err), exit);
+        assert_eq!(err.to_string(), format!("{words}; zoom-move stopped"));
+        assert_eq!(
+            fake.sets(),
+            [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
+        );
+    }
+}
+
+#[test]
+fn a_move_whose_write_failed_is_still_stopped() {
+    // The camera took the move, but its answer never came back.
+    let fake = Fake::default();
+    fake.lost_sets.set(1);
+    let ran = run_with(
+        &fake,
+        TINY,
+        &["set", "zoom-move", "1,3", "--for", "1s"],
+        None,
+        true,
+    );
+    assert_eq!(exit_for(&ran.result.unwrap_err()), Exit::Device);
+    assert!(ran.holds.is_empty());
+    assert_eq!(
+        fake.sets(),
+        [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
+    );
+}
+
+#[test]
+fn a_panic_during_a_move_still_stops_it() {
+    let fake = Fake::default();
+    let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), &fake);
+    let script = Script {
+        panic: true,
+        ..Script::FINISH
+    };
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        run_on(
+            &cam,
+            TINY,
+            &["set", "zoom-move", "1,3", "--for", "1s"],
+            None,
+            script,
+        )
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        fake.sets(),
+        [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
+    );
+}
+
+#[test]
+fn set_reports_a_range_it_could_not_read() {
+    for args in [&["set", "zoom", "50"][..], &["set", "zoom", "--by", "10"]] {
+        let mut fake = Fake::default().zoom(40, 0, 100);
+        fake.silent.insert((RequestCode::GetMax, ZOOM));
+        let (exit, text) = fails(&fake, args);
+        assert_eq!(exit, Exit::Device, "{args:?}");
+        assert!(text.starts_with("reading zoom's range"), "{args:?}: {text}");
+        assert!(fake.sets().is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn set_goes_ahead_when_the_camera_reports_no_range() {
+    // GET_MIN and GET_MAX stall: the camera does not say.
+    let fake = Fake::default().answer(RequestCode::GetCur, ZOOM, 40u16.to_le_bytes().to_vec());
+    ok(&fake, &["set", "zoom", "500"]);
+    ok(&fake, &["set", "zoom", "--by", "10"]);
+    assert_eq!(
+        fake.sets(),
+        [
+            (ZOOM, 500u16.to_le_bytes().to_vec()),
+            (ZOOM, 50u16.to_le_bytes().to_vec())
+        ]
+    );
 }
 
 #[test]
@@ -770,6 +990,42 @@ fn wake_without_a_saved_pose_centres() {
     let fake = Fake::default();
     run_with(&fake, TINY, &["wake"], None, true).result.unwrap();
     assert_eq!(fake.sets(), [(PAN_TILT, pan_tilt(0.0, 0.0))]);
+}
+
+#[test]
+fn wake_without_pan_tilt_still_restores_the_zoom() {
+    let fake = Fake::default();
+    let cam = Camera::new(tiny_without(&[Control::PanTiltAbsolute]), &fake);
+    let pose = Pose {
+        pan: 11.0,
+        tilt: -11.0,
+        zoom: 20.4,
+    };
+    run_on(&cam, TINY, &["wake"], Some(pose), Script::FINISH)
+        .result
+        .unwrap();
+    assert_eq!(fake.sets(), [(ZOOM, 20u16.to_le_bytes().to_vec())]);
+}
+
+#[test]
+fn wake_with_nothing_it_can_send_is_rejected() {
+    let fake = Fake::default();
+    let pose = Pose {
+        pan: 11.0,
+        tilt: -11.0,
+        zoom: 20.4,
+    };
+    let zoom_only = Camera::new(tiny_without(&[Control::PanTiltAbsolute]), &fake);
+    let neither = Camera::new(
+        tiny_without(&[Control::PanTiltAbsolute, Control::ZoomAbsolute]),
+        &fake,
+    );
+    for (cam, saved) in [(&zoom_only, None), (&neither, Some(pose))] {
+        let ran = run_on(cam, TINY, &["wake"], saved, Script::FINISH);
+        let err = ran.result.unwrap_err();
+        assert_eq!(exit_for(&err), Exit::Rejected, "{err:#}");
+    }
+    assert!(fake.sets().is_empty());
 }
 
 #[test]

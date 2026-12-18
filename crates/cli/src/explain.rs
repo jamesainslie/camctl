@@ -26,8 +26,8 @@ pub fn auto_owner(control: Control) -> Option<(Control, &'static str)> {
 
 /// What to tell the user when the camera stalled a write to `control`.
 /// `disabled_by_auto` is the `GET_INFO` bit, `None` when that could not be
-/// read; `camera` is the `--camera` argument to repeat in the suggested
-/// command.
+/// read; `camera` is the `--camera` argument to repeat, quoted for the
+/// shell, in the suggested command.
 #[must_use]
 pub fn refused_write(
     control: Control,
@@ -36,7 +36,9 @@ pub fn refused_write(
 ) -> String {
     let key = control.key();
     let release = auto_owner(control).map(|(owner, value)| {
-        let camera = camera.map(|c| format!(" -c {c}")).unwrap_or_default();
+        let camera = camera
+            .map(|c| format!(" -c {}", shell_word(c)))
+            .unwrap_or_default();
         (
             owner.key(),
             format!("camctl{camera} set {} {value}", owner.key()),
@@ -55,6 +57,20 @@ pub fn refused_write(
         (Some(false) | None, _) => {
             format!("the camera refused to set {key} (it stalled the request)")
         }
+    }
+}
+
+/// `text` as one word for a POSIX shell or fish: as it is when it holds
+/// nothing a shell treats specially, otherwise in single quotes.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:,/+@".contains(&b));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
@@ -88,6 +104,30 @@ mod tests {
             refused_write(Control::ExposureTimeAbsolute, Some(true), Some("1")),
             "exposure is under auto control; run `camctl -c 1 set exposure-mode manual` first"
         );
+    }
+
+    #[test]
+    fn the_suggested_command_quotes_the_camera_for_the_shell() {
+        let suggest = |camera| refused_write(Control::FocusAbsolute, Some(true), Some(camera));
+        assert!(
+            suggest("tiny 2").contains("`camctl -c 'tiny 2' set focus-auto off`"),
+            "{}",
+            suggest("tiny 2")
+        );
+        assert!(
+            suggest("bob's cam").contains(r"`camctl -c 'bob'\''s cam' set focus-auto off`"),
+            "{}",
+            suggest("bob's cam")
+        );
+        assert!(suggest("$(rm)&").contains("-c '$(rm)&' set"));
+        // Plain words and every other selector form go as they are.
+        for plain in ["1", "tiny", "3564:fef9", "0x00122400", "c920-pro_v2.1"] {
+            assert!(
+                suggest(plain).contains(&format!("`camctl -c {plain} set")),
+                "{}",
+                suggest(plain)
+            );
+        }
     }
 
     #[test]

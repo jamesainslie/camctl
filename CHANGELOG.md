@@ -21,10 +21,13 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   degrees right and up, and its zoom.
 - `camctl set zoom --by 10` and `camctl point --by 5 0` change by an
   amount, stopping at the ends of the camera's range.
-- `camctl set zoom-move 1,3 --for 500ms` moves for that long and then
-  sends the stop itself, also when interrupted with Ctrl-C.
+- `camctl set zoom-move 1,3 --for 500ms` moves for that long, up to an
+  hour, and then sends the stop itself. The stop also goes out when
+  Ctrl-C, `kill` or a closed terminal ends camctl at any point in the
+  move, or a write fails part way.
 - `-c` also picks a camera by part of its name, by `VID:PID` or by USB
-  location.
+  location. A camera whose whole name is given wins over others whose
+  names contain it.
 - `camctl completions <shell>`, and the Homebrew formula installs bash,
   zsh and fish completions.
 - `camctl dump-descriptor` writes the camera's raw USB configuration
@@ -44,15 +47,18 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 - `camctl set` refuses a value outside the camera's range and names the
   range, and when the camera refuses a write it says which automatic
   control holds it and how to release it, such as
-  `camctl set focus-auto off`.
+  `camctl set focus-auto off`, with the camera quoted for the shell. A
+  range the camera fails to answer for is an error, not skipped.
 - `camctl set zoom +10` is refused with a hint to use `--by`, instead of
   setting 10.
 - `camctl wake` returns the camera to the pan, tilt and zoom camctl.app
-  saved for it, instead of to centre.
+  saved for it, instead of to centre. A camera that cannot pan or tilt
+  still gets its zoom back.
 - `camctl` exits with distinct, documented codes: 2 for usage, 3 for no
   matching camera, 4 for an unsupported control or a rejected value, 5
-  for a device or USB failure. `camctl list` with no cameras prints
-  nothing and exits 0.
+  for a device or USB failure, and 130, 143 or 129 when Ctrl-C, SIGTERM
+  or a closed terminal stops a timed move. `camctl list` with no cameras
+  prints nothing and exits 0.
 - `--help` lists every control key and says which commands use the
   camera's own pan sign (`get` and `set pan-tilt`) and which use right
   and up (`point`).
