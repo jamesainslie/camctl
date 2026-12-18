@@ -5,6 +5,7 @@
 
 mod changelog;
 mod checks;
+mod commit_msg;
 mod dist;
 mod homebrew;
 mod manifest;
@@ -43,6 +44,12 @@ enum Task {
     /// Use the repository's git hooks: a format check before each commit
     /// and `cargo xtask ci` before each push.
     InstallHooks,
+    /// Fail unless the commit message in FILE has a Conventional Commits
+    /// subject (the commit-msg hook).
+    CommitMsg {
+        /// The message file git passes to the commit-msg hook.
+        file: PathBuf,
+    },
     /// Fail unless CHANGELOG.md changed relative to `--base` (for PRs).
     ChangelogCheck {
         #[arg(long, default_value = "origin/main")]
@@ -146,6 +153,7 @@ fn main() -> Result<()> {
         Task::Lint => checks::lint(),
         Task::Check => checks::check(),
         Task::InstallHooks => checks::install_hooks(),
+        Task::CommitMsg { file } => commit_msg::hook(&file),
         Task::ChangelogCheck { base } => release::changelog_check(&base),
         Task::Notes { version } => release::notes(version),
         Task::Release { version, dry_run } => release::release(version, dry_run),

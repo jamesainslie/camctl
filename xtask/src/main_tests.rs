@@ -21,3 +21,11 @@ fn tag_pushes_only_when_asked() {
         Task::Tag { push: true }
     ));
 }
+
+#[test]
+fn commit_msg_takes_the_message_file() {
+    assert!(matches!(
+        parse(&["commit-msg", ".git/COMMIT_EDITMSG"]),
+        Task::CommitMsg { file } if file == std::path::Path::new(".git/COMMIT_EDITMSG")
+    ));
+}
