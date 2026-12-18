@@ -4,6 +4,7 @@ mod commands;
 mod duration;
 mod exit;
 mod explain;
+mod interrupt;
 mod saved;
 mod select;
 mod values;
@@ -11,8 +12,7 @@ mod values;
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal as _, Write};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use camctl_core::identity::UsbIdentity;
@@ -24,6 +24,7 @@ use clap_complete::Shell;
 use serde_json::json;
 
 use crate::commands::SetRequest;
+use crate::interrupt::Interrupt;
 use crate::select::{Candidate, Selector};
 
 /// Shown after the long help (`camctl --help`).
@@ -295,7 +296,7 @@ fn run(cli: Cli) -> Result<()> {
                 &mut Io {
                     out: &mut stdout,
                     pause: &mut std::thread::sleep,
-                    hold: &mut hold,
+                    catch: &mut || Ok(Box::new(Interrupt::catch()?)),
                     saved: &saved,
                 },
             )
@@ -315,8 +316,8 @@ struct Io<'a> {
     out: &'a mut dyn Write,
     /// The pause between a probe's retries.
     pause: &'a mut dyn FnMut(Duration),
-    /// Wait out a timed move; false when Ctrl-C cut it short.
-    hold: &'a mut dyn FnMut(Duration) -> bool,
+    /// Start catching signals for a timed move.
+    catch: commands::Catch<'a>,
     /// The pose camctl.app saved for this camera.
     saved: &'a dyn Fn() -> Option<camctl_core::pose::Pose>,
 }
@@ -350,7 +351,7 @@ fn drive<T: Transport>(
             },
             json,
             options.selector,
-            io.hold,
+            io.catch,
             io.out,
         ),
         CameraCommand::Point { right, up, by } => match (right, up) {
@@ -462,40 +463,6 @@ fn refuse_terminal(is_terminal: bool) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Set by the SIGINT handler while a timed move waits.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_interrupt(_signal: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::SeqCst);
-}
-
-/// Wait `duration`, or until Ctrl-C; false when interrupted. Ctrl-C is
-/// caught only during the wait, so the move's stop is always sent.
-fn hold(duration: Duration) -> bool {
-    let handler = on_interrupt as extern "C" fn(libc::c_int);
-    // SAFETY: the handler only stores to an atomic, which is
-    // async-signal-safe, and has the signature signal(3) expects.
-    unsafe {
-        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
-    }
-    let end = Instant::now() + duration;
-    let finished = loop {
-        if INTERRUPTED.load(Ordering::SeqCst) {
-            break false;
-        }
-        let now = Instant::now();
-        if now >= end {
-            break true;
-        }
-        std::thread::sleep((end - now).min(Duration::from_millis(20)));
-    };
-    // SAFETY: restoring the default disposition of SIGINT.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-    }
-    finished
 }
 
 #[cfg(test)]

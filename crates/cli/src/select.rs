@@ -3,7 +3,7 @@
 //! The argument is read as, in order: an index from `camctl list` (all
 //! digits), a USB vendor and product ID pair in hex (`3564:fef9`), a USB
 //! location in hex (`0x00122400`), or else part of the camera's name, in
-//! any case.
+//! any case. A name matched whole wins over longer names containing it.
 
 use std::fmt;
 use std::str::FromStr;
@@ -119,8 +119,9 @@ pub fn describe(index: usize, camera: &Candidate<'_>) -> String {
 }
 
 /// The index of the camera `selector` picks from `cameras` (the first when
-/// there is no selector). Fails with [`exit::Exit::NoCamera`] when none
-/// is connected, none matches, or several match.
+/// there is no selector). A name matched whole, in any case, wins over
+/// names that only contain it. Fails with [`exit::Exit::NoCamera`] when
+/// none is connected, none matches, or several match equally well.
 pub fn select(selector: Option<&Selector>, cameras: &[Candidate<'_>]) -> Result<usize> {
     if cameras.is_empty() {
         return Err(exit::no_camera("no UVC cameras found"));
@@ -141,14 +142,25 @@ pub fn select(selector: Option<&Selector>, cameras: &[Candidate<'_>]) -> Result<
             Ok(*i)
         } else {
             Err(exit::no_camera(format!(
-                "no camera {i}; the cameras are:{}",
+                "no camera {i} (digits pick a camera by index); the cameras are:{}",
                 listing()
             )))
         };
     }
-    let found: Vec<usize> = (0..cameras.len())
+    let mut found: Vec<usize> = (0..cameras.len())
         .filter(|&i| cameras[i].matches(selector))
         .collect();
+    // A whole name wins over the longer names that contain it.
+    if let Selector::Name(name) = selector {
+        let whole: Vec<usize> = found
+            .iter()
+            .copied()
+            .filter(|&i| cameras[i].name.to_lowercase() == name.to_lowercase())
+            .collect();
+        if !whole.is_empty() {
+            found = whole;
+        }
+    }
     match found.as_slice() {
         [one] => Ok(*one),
         [] => Err(exit::no_camera(format!(
@@ -261,6 +273,60 @@ mod tests {
         assert_eq!(
             select(Some(&parse("0x130000")), &[TINY, TINY_TOO]).unwrap(),
             1
+        );
+    }
+
+    const BRIO: Candidate<'static> = LOGI;
+    const BRIO_4K: Candidate<'static> = Candidate {
+        name: "Logitech BRIO 4K",
+        identity: UsbIdentity {
+            location: 0x0014_0000,
+            vendor_id: 0x046d,
+            product_id: 0x0946,
+        },
+    };
+
+    #[test]
+    fn a_whole_name_wins_over_a_longer_name_containing_it() {
+        for cams in [[BRIO, BRIO_4K], [BRIO_4K, BRIO]] {
+            let want = cams.iter().position(|c| c.name == "Logitech BRIO");
+            assert_eq!(
+                select(Some(&parse("logitech brio")), &cams).ok(),
+                want,
+                "{cams:?}"
+            );
+            assert_eq!(
+                select(Some(&parse("Logitech BRIO 4K")), &cams).ok(),
+                cams.iter().position(|c| c.name == "Logitech BRIO 4K")
+            );
+        }
+        // Part of a name that both share still asks for more.
+        let err = select(Some(&parse("brio")), &[BRIO, BRIO_4K]).unwrap_err();
+        assert_eq!(exit_for(&err), Exit::NoCamera);
+        let text = err.to_string();
+        assert!(text.contains("brio matches 2 cameras"), "{text}");
+        assert!(text.contains("0: Logitech BRIO ("), "{text}");
+        assert!(text.contains("1: Logitech BRIO 4K ("), "{text}");
+    }
+
+    #[test]
+    fn two_cameras_with_the_same_whole_name_are_ambiguous() {
+        let err = select(Some(&parse("obsbot tiny 2 lite")), &[TINY, LOGI, TINY_TOO]).unwrap_err();
+        assert_eq!(exit_for(&err), Exit::NoCamera);
+        let text = err.to_string();
+        assert!(text.contains("matches 2 cameras"), "{text}");
+        assert!(text.contains("0: OBSBOT Tiny 2 Lite"), "{text}");
+        assert!(text.contains("2: OBSBOT Tiny 2 Lite"), "{text}");
+        assert!(!text.contains("Logitech"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_index_says_digits_are_an_index() {
+        let err = select(Some(&parse("2")), &[TINY]).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("no camera 2 (digits pick a camera by index); the cameras are:"),
+            "{err}"
         );
     }
 

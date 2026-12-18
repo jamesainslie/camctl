@@ -19,7 +19,7 @@ use camctl_uvc::{
 };
 use serde_json::json;
 
-use crate::exit;
+use crate::exit::{self, Exit};
 use crate::explain;
 use crate::values::{self, degrees, format};
 
@@ -40,7 +40,7 @@ pub fn controls<T: Transport>(cam: &Camera<T>, json: bool, out: &mut dyn Write) 
                 c,
                 value.as_ref().ok(),
                 range.as_ref(),
-                value.as_ref().err(),
+                value.as_ref().err().map(String::as_str),
             ));
         } else {
             let current = value.map_or_else(|e| format!("({e})"), |v| format(c, &v));
@@ -62,7 +62,7 @@ pub fn control_json(
     c: Control,
     value: Option<&Value>,
     range: Option<&ControlRange>,
-    error: Option<&String>,
+    error: Option<&str>,
 ) -> serde_json::Value {
     let text = |v: Option<&Value>| v.map(|v| format(c, v));
     let range = range.copied().unwrap_or_default();
@@ -183,13 +183,31 @@ pub struct SetRequest {
     pub duration: Option<Duration>,
 }
 
+/// Waits out a timed move. One is made, catching signals, just before
+/// the move is sent, and dropped only after its stop, so a signal at any
+/// point in between still lets camctl send the stop before it exits.
+pub trait Hold {
+    /// Wait `duration`, or until a signal arrives; false when one cut the
+    /// wait short.
+    fn wait(&mut self, duration: Duration) -> bool;
+    /// How camctl should exit for the signal caught since this hold was
+    /// made, if any.
+    fn caught(&self) -> Option<Exit>;
+}
+
+/// Starts a [`Hold`] for a timed move.
+pub type Catch<'a> = &'a mut dyn FnMut() -> Result<Box<dyn Hold>>;
+
 /// `set`: write one control. An absolute value is checked against the
 /// camera's range first; a change (`--by`) is added to the current value
-/// and held inside the range. A move with a duration is stopped after
-/// it: `hold` waits, returning false when Ctrl-C cut the wait short. A
-/// refused write is explained (see [`explain::refused_write`]); `selector`
-/// is the `--camera` argument to repeat in the suggested command. After a
-/// write that is not a timed move, prints the value read back: as text
+/// and held inside the range. A range the camera does not report is not
+/// checked, but one it fails to answer for is an error. A move with a
+/// duration is stopped after it: `catch` starts the [`Hold`] that waits,
+/// before the move is sent, and the stop goes out on every path once the
+/// move has been sent, a failed write or a panic included. A refused write
+/// is explained (see [`explain::refused_write`]); `selector` is the
+/// `--camera` argument to repeat in the suggested command. After a write
+/// that is not a timed move, prints the value read back: as text
 /// `KEY = VALUE`, or with `json` the object [`control_json`] describes,
 /// whose `error` says why a read-back failed.
 pub fn set<T: Transport>(
@@ -197,7 +215,7 @@ pub fn set<T: Transport>(
     request: &SetRequest,
     json: bool,
     selector: Option<&str>,
-    hold: &mut dyn FnMut(Duration) -> bool,
+    catch: Catch<'_>,
     out: &mut dyn Write,
 ) -> Result<()> {
     let c = request.control;
@@ -214,27 +232,69 @@ pub fn set<T: Transport>(
         let Some(current) = current.as_int() else {
             return Err(exit::rejected(format!("{key} did not read as a number")));
         };
-        let range = cam.range(c).unwrap_or_default();
-        Value::Int(values::add_delta(current, delta, &range))
+        Value::Int(values::add_delta(current, delta, &range(cam, c)?))
     } else {
         let value = values::parse_absolute(c, &request.value)?;
-        if !moves && let Ok(range) = cam.range(c) {
-            values::check_range(c, value, &range)?;
+        if !moves {
+            values::check_range(c, value, &range(cam, c)?)?;
         }
         value
     };
+    let Some(duration) = request.duration else {
+        write(cam, c, value, selector)?;
+        return read_back(cam, c, json, out);
+    };
+    // Dropped in reverse: the stop goes out before signals are released.
+    let mut hold = catch()?;
+    let moving = Moving {
+        cam,
+        control: c,
+        stop: Some(values::stopped(value)),
+        selector,
+    };
     write(cam, c, value, selector)?;
-    if let Some(duration) = request.duration {
-        let finished = hold(duration);
-        write(cam, c, values::stopped(value), selector)
-            .with_context(|| format!("stopping {key}"))?;
-        if !finished {
-            return Err(exit::interrupted(format!("interrupted; {key} stopped")));
+    let finished = hold.wait(duration);
+    moving.stop().with_context(|| format!("stopping {key}"))?;
+    match hold.caught() {
+        None if finished => Ok(()),
+        caught => {
+            let exit = caught.unwrap_or(Exit::Interrupted);
+            let what = match exit {
+                Exit::Terminated => "terminated",
+                Exit::HungUp => "hung up",
+                _ => "interrupted",
+            };
+            Err(exit::signalled(exit, format!("{what}; {key} stopped")))
         }
-        return Ok(());
     }
-    // The write succeeded; a read-back that fails (relative controls
-    // often cannot be read) is worth a note, not a failure.
+}
+
+/// `c`'s range, or an empty one when the camera does not report it or
+/// lacks the control. A camera that fails to answer is an error.
+fn range<T: Transport>(cam: &Camera<T>, c: Control) -> Result<ControlRange> {
+    match cam.range(c) {
+        Ok(range) => Ok(range),
+        Err(
+            CameraError::Unsupported(_)
+            | CameraError::Request {
+                source: TransportError::Stall,
+                ..
+            },
+        ) => Ok(ControlRange::default()),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("reading {}'s range", c.key()))),
+    }
+}
+
+/// After a write, print the value read back. The write succeeded, so a
+/// read-back that fails (relative controls often cannot be read) is worth
+/// a note, not a failure.
+fn read_back<T: Transport>(
+    cam: &Camera<T>,
+    c: Control,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let key = c.key();
     match (cam.get(c), json) {
         (Ok(v), false) => writeln!(out, "{key} = {}", format(c, &v))?,
         (Err(e), false) => eprintln!("{key}: set (read-back unavailable: {e:#})"),
@@ -244,11 +304,51 @@ pub fn set<T: Transport>(
             writeln!(
                 out,
                 "{}",
-                control_json(c, read.as_ref().ok(), range.as_ref(), read.as_ref().err())
+                control_json(
+                    c,
+                    read.as_ref().ok(),
+                    range.as_ref(),
+                    read.as_ref().err().map(String::as_str)
+                )
             )?;
         }
     }
     Ok(())
+}
+
+/// A move that has been, or is about to be, sent. [`Moving::stop`] sends
+/// its stop; if that never happens, because a write failed or something
+/// panicked, dropping it sends the stop instead.
+struct Moving<'a, T: Transport> {
+    cam: &'a Camera<T>,
+    control: Control,
+    /// The stop, until it has been sent.
+    stop: Option<Value>,
+    selector: Option<&'a str>,
+}
+
+impl<T: Transport> Moving<'_, T> {
+    /// Send the stop.
+    fn stop(mut self) -> Result<()> {
+        match self.stop.take() {
+            Some(stop) => write(self.cam, self.control, stop, self.selector),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<T: Transport> Drop for Moving<'_, T> {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take()
+            && let Err(e) = self.cam.set(self.control, stop)
+        {
+            eprintln!(
+                "camctl: stopping {}: {:#}",
+                self.control.key(),
+                anyhow::Error::from(e)
+            );
+        }
+    }
 }
 
 /// Set `c`, explaining a stall in terms of the camera's automatic modes.
@@ -417,17 +517,31 @@ pub fn sleep<T: Transport>(cam: &Camera<T>, quirks: CameraQuirks, pause: Pause<'
 
 /// `wake`: back to `saved`, the pose camctl.app remembered for this
 /// camera (pan, tilt and zoom), or to centre with zoom left alone when it
-/// remembered none.
+/// remembered none. Sends only what the camera has: a camera without pan
+/// and tilt still gets its zoom back. Rejected when there is nothing it
+/// can send.
 pub fn wake<T: Transport>(cam: &Camera<T>, saved: Option<Pose>) -> Result<()> {
-    let aim = match saved {
-        Some(pose) => Value::pan_tilt_from_degrees(pose.pan, pose.tilt)?,
-        None => Value::PanTilt { pan: 0, tilt: 0 },
-    };
-    cam.set(Control::PanTiltAbsolute, aim)?;
-    if let Some(pose) = saved
-        && cam.topology().supports(Control::ZoomAbsolute)
-    {
-        cam.set(Control::ZoomAbsolute, Value::Int(whole(pose.zoom)))?;
+    let topology = cam.topology();
+    let aims = topology.supports(Control::PanTiltAbsolute);
+    let zoom = saved
+        .filter(|_| topology.supports(Control::ZoomAbsolute))
+        .map(|pose| Value::Int(whole(pose.zoom)));
+    if !aims && zoom.is_none() {
+        return Err(exit::rejected(if saved.is_some() {
+            "this camera can neither aim nor zoom"
+        } else {
+            "this camera cannot aim, and camctl.app saved no zoom for it"
+        }));
+    }
+    if aims {
+        let aim = match saved {
+            Some(pose) => Value::pan_tilt_from_degrees(pose.pan, pose.tilt)?,
+            None => Value::PanTilt { pan: 0, tilt: 0 },
+        };
+        cam.set(Control::PanTiltAbsolute, aim)?;
+    }
+    if let Some(zoom) = zoom {
+        cam.set(Control::ZoomAbsolute, zoom)?;
     }
     Ok(())
 }

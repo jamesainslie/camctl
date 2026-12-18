@@ -2,7 +2,13 @@
 
 use std::time::Duration;
 
-/// Parse a positive duration: a number followed by `ms`, `s` or `m`.
+/// The longest duration [`parse`] takes. A camera crosses its whole range
+/// in seconds, and anything longer than [`std::time::Instant`] can reach
+/// would panic in the wait.
+const LONGEST: Duration = Duration::from_hours(1);
+
+/// Parse a positive duration of at most an hour: a number followed by
+/// `ms`, `s` or `m`.
 pub fn parse(text: &str) -> Result<Duration, String> {
     let text = text.trim();
     let split = text
@@ -22,7 +28,10 @@ pub fn parse(text: &str) -> Result<Duration, String> {
     if value <= 0.0 {
         return Err(format!("{text:?} is not a positive duration"));
     }
-    Duration::try_from_secs_f64(value * scale).map_err(|_| format!("{text:?} is too long"))
+    match Duration::try_from_secs_f64(value * scale) {
+        Ok(duration) if duration <= LONGEST => Ok(duration),
+        _ => Err(format!("{text:?} is longer than an hour")),
+    }
 }
 
 #[cfg(test)]
@@ -48,6 +57,16 @@ mod tests {
     fn nonsense_is_refused() {
         for bad in ["", "ms", "-1s", "0s", "1h", "1.2.3s", "fast", "1e400s"] {
             assert!(parse(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn an_hour_is_the_longest() {
+        assert_eq!(parse("60m").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse("3600s").unwrap(), Duration::from_secs(3600));
+        for long in ["61m", "3601s", "3600001ms", "9300000000000000000s"] {
+            let err = parse(long).unwrap_err();
+            assert!(err.contains("longer than an hour"), "{long}: {err}");
         }
     }
 }
