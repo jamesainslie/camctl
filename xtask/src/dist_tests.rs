@@ -77,3 +77,26 @@ fn an_apple_id_needs_its_team_and_password() {
 fn no_credentials_means_no_notarization() {
     assert_eq!(notary(env(&[])), None);
 }
+
+#[test]
+fn the_app_is_bundled_into_dist_unless_told_otherwise() {
+    assert_eq!(bundled_app(None), Path::new("dist/camctl.app"));
+    assert_eq!(
+        bundled_app(Some(String::new())),
+        Path::new("dist/camctl.app")
+    );
+    assert_eq!(
+        bundled_app(Some("target/app".into())),
+        Path::new("target/app/camctl.app")
+    );
+    assert_eq!(
+        bundled_app(Some("/tmp/camctl".into())),
+        Path::new("/tmp/camctl/camctl.app")
+    );
+}
+
+#[test]
+fn the_app_task_builds_debug_unless_asked_for_release() {
+    assert_eq!(bundle_profile(false), "debug");
+    assert_eq!(bundle_profile(true), "release");
+}

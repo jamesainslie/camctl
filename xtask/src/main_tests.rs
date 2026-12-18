@@ -44,3 +44,21 @@ fn pre_push_takes_the_hook_arguments() {
         }
     ));
 }
+
+#[test]
+fn app_builds_and_optionally_runs() {
+    assert!(matches!(
+        parse(&["app"]),
+        Task::App {
+            run: false,
+            release: false
+        }
+    ));
+    assert!(matches!(
+        parse(&["app", "--run", "--release"]),
+        Task::App {
+            run: true,
+            release: true
+        }
+    ));
+}

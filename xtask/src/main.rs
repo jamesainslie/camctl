@@ -88,6 +88,16 @@ enum Task {
     },
     /// Check that a pushed tag matches Cargo.toml and the changelog.
     VerifyTag { tag: String },
+    /// Build and sign camctl.app with scripts/bundle.sh (a debug build by
+    /// default), signed ad hoc when there is no signing certificate.
+    App {
+        /// Open the app once it is built.
+        #[arg(long)]
+        run: bool,
+        /// Build with the release profile.
+        #[arg(long)]
+        release: bool,
+    },
     /// Build the release artifacts into dist/.
     Dist,
     /// Write the Homebrew cask (the app) and formula (the CLI) for the
@@ -171,6 +181,7 @@ fn main() -> Result<()> {
         Task::Release { version, dry_run } => release::release(version, dry_run),
         Task::Tag { push } => release::tag(push),
         Task::VerifyTag { tag } => release::verify_tag(&tag),
+        Task::App { run, release } => dist::app(run, release),
         Task::Dist => dist::dist(),
         Task::Homebrew { tap, sums } => dist::homebrew_task(
             &tap,

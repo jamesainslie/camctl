@@ -2,7 +2,7 @@
 //! signed and, given credentials, notarized, and the Homebrew cask and
 //! formula that install them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -144,6 +144,34 @@ pub fn dist() -> Result<()> {
     sums.push('\n');
     std::fs::write(dist.join("SHA256SUMS"), sums)?;
     println!("{app_zip}\n{cli_tar}\ndist/SHA256SUMS");
+    Ok(())
+}
+
+/// The cargo profile `cargo xtask app` builds: debug, for a quick
+/// rebuild, unless `release` asks for an optimized one.
+fn bundle_profile(release: bool) -> &'static str {
+    if release { "release" } else { "debug" }
+}
+
+/// Where `scripts/bundle.sh` puts camctl.app, relative to the workspace
+/// root unless absolute: in `dir` (`CAMCTL_BUNDLE_DIR`), or in dist/ when
+/// that is unset or empty, as the script does.
+fn bundled_app(dir: Option<String>) -> PathBuf {
+    let dir = dir
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "dist".to_owned());
+    Path::new(&dir).join("camctl.app")
+}
+
+/// Build and sign camctl.app with `scripts/bundle.sh`, as a debug build
+/// unless `release`, and with `open`, launch it. Without a signing
+/// certificate the script signs ad hoc and says so.
+pub fn app(open: bool, release: bool) -> Result<()> {
+    run(&script("bundle.sh")?, &[bundle_profile(release)])?;
+    if open {
+        let app = bundled_app(std::env::var("CAMCTL_BUNDLE_DIR").ok());
+        run("open", &[utf8(&app)?])?;
+    }
     Ok(())
 }
 
