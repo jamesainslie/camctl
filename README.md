@@ -507,6 +507,7 @@ runs the same tasks locally and in CI:
 | `cargo xtask pre-push [REMOTE [URL]]` | The fast checks a push needs, from the ref updates on standard input: the matching lint steps, and Clippy when Rust inputs changed (the pre-push hook) |
 | `cargo xtask commit-msg FILE` | Fails unless the commit message has a Conventional Commits subject (the commit-msg hook) |
 | `cargo xtask app [--run] [--release]` | Build and sign `camctl.app` with `scripts/bundle.sh` (debug by default), and with `--run` open it |
+| `cargo xtask hardware [--only cli\|app] [--report PATH]` | Check camctl on a real Tiny 2 Lite: the automated CLI tier, then the guided app tier, and write a Markdown report (see [Hardware checks](#hardware-checks)) |
 | `cargo xtask changelog-check` | Fails unless `CHANGELOG.md` changed against `origin/main` (CI runs it on PRs) |
 | `cargo xtask release` | Changelog-driven release preparation: derive the version, cut the changelog, set the version, commit |
 | `cargo xtask tag [--push]` | Tag `main` after a release PR merges: fetches, requires a clean HEAD equal to `origin/main`, and with `--push` pushes the tag |
@@ -548,8 +549,9 @@ The tests need no camera:
   states, the instance lock and the app's lifecycle.
 - The `xtask` tests cover changelog parsing and consistency, the semver
   rules, the workspace manifest rules, the tool pins, the commit message
-  rule, which checks a push needs, the release signing identity, and when
-  a release may be tagged.
+  rule, which checks a push needs, the release signing identity, when
+  a release may be tagged, and the hardware runner's parsers, step table,
+  judging and report, with scripted answers and fake evidence.
 
 The `devices` example prints the camera permission state and each
 AVFoundation device with its formats as the format policy classifies them.
@@ -595,6 +597,49 @@ so the pinned version runs even when another copy comes first on `PATH`.
 Otherwise it uses the tool on `PATH`. A version other than the pinned one
 prints a warning locally and fails on CI. A missing tool fails locally and
 on CI.
+
+### Hardware checks
+
+The tests above need no camera. `cargo xtask hardware` checks what they
+cannot, on a real OBSBOT Tiny 2 Lite: the CLI's moves, ranges and exit
+codes against the camera, and the app as a person sees it. Run it before
+merging a change to camera control, capture, the preview or the menu bar
+shell, and before a release.
+
+Before running it:
+
+- Plug in the Tiny 2 Lite. The checks use the first camera with VID:PID
+  `3564:fef9`; set `CAMCTL_HW_CAMERA` to a `-c` selector to check another.
+- Install camctl.app, or build and open one with `cargo xtask app --run`.
+- Show the preview. A sleeping Tiny 2 Lite ignores pan and tilt until an
+  app opens its video, so the movement checks need the preview open. The
+  app reads the camera only while idle, so it does not fight the CLI.
+
+It runs two tiers, then writes the report:
+
+1. The CLI tier runs
+   `cargo test -p camctl-cli --test hardware -- --ignored --test-threads=1`.
+   The tests in `crates/cli/tests/hardware.rs` are ignored by a normal
+   `cargo test`. They drive the built `camctl` binary, and xtask records
+   each one's result from the test output.
+2. The app tier walks you through the app. Each step says what to do and
+   what to expect, and xtask gathers evidence as it goes: new lines in
+   `~/Library/Logs/camctl/camctl.log`, the camera's position read with
+   `camctl point`, whether camctl.app runs, and its idle wakeups sampled
+   with `top` while the preview is hidden. A step passes by itself when
+   its evidence settles it. Otherwise xtask shows the evidence and asks:
+   `p` pass, `f` fail, `s` skip or `q` quit. Steps that need the same
+   setup run together (unplugging the camera, a second camera, VoiceOver,
+   an installed signed build), you can skip a whole group, and resetting
+   the camera permission comes last.
+
+`--only cli` or `--only app` runs one tier. Without a terminal on
+standard input, only the CLI tier runs. The report goes to
+`hardware-report.md` in cargo's target directory (`target/` by default),
+or to `--report PATH`. It gives the date in UTC and US Eastern, the macOS
+version, camctl's version and commit, and the camera's name and VID:PID,
+then a row per check with its result and evidence, ready to paste into a
+pull request. xtask exits non-zero when any check failed.
 
 ### Lint policy
 
