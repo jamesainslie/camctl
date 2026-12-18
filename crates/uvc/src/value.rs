@@ -1,56 +1,120 @@
 //! Control values and their wire encoding.
 
 use crate::control::{Shape, Width};
+use crate::modes::AeMode;
 
 /// Arc-seconds per degree, the unit of UVC pan, tilt and roll.
 pub const ARC_SECONDS_PER_DEGREE: f64 = 3600.0;
 
 /// A control value, decoded from or encoded to its wire bytes.
+///
+/// Each variant matches one or more [`Shape`]s; [`Value::encode`] refuses
+/// a variant that does not match the control's shape. The ranges given
+/// below are what the wire format can carry. The range a camera accepts
+/// is usually narrower and comes from its `GET_MIN` and `GET_MAX`
+/// answers (see [`crate::ControlRange`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     /// Scalars, switches (0 or 1), enums and the auto-exposure mode bitmap.
     Int(i64),
-    /// Absolute pan and tilt in arc-seconds.
-    PanTilt { pan: i32, tilt: i32 },
+    /// Absolute pan and tilt in arc-seconds (see
+    /// [`ARC_SECONDS_PER_DEGREE`]), as in `CT_PANTILT_ABSOLUTE_CONTROL`.
+    PanTilt {
+        /// Pan in arc-seconds. The spec makes positive clockwise seen from
+        /// above (to the right), though some cameras, such as the OBSBOT
+        /// Tiny 2 Lite, turn left for positive values.
+        pan: i32,
+        /// Tilt in arc-seconds. Positive points the lens up.
+        tilt: i32,
+    },
     /// Relative pan/tilt: direction (-1, 0, 1) and speed for each axis.
     PanTiltSpeed {
+        /// Pan direction: 1 clockwise seen from above, -1 the other way,
+        /// 0 stop. Sent as the byte 0x01, 0xFF or 0x00.
         pan: i8,
+        /// Pan speed, in the camera's own steps between its `GET_MIN` and
+        /// `GET_MAX`.
         pan_speed: u8,
+        /// Tilt direction: 1 up, -1 down, 0 stop.
         tilt: i8,
+        /// Tilt speed, in the camera's own steps between its `GET_MIN` and
+        /// `GET_MAX`.
         tilt_speed: u8,
     },
     /// Relative zoom: direction (-1, 0, 1), digital zoom on or off, speed.
     ZoomSpeed {
+        /// 1 towards telephoto (zoom in), -1 towards wide angle, 0 stop.
         direction: i8,
+        /// Whether the camera may go on into digital zoom after the optical
+        /// range runs out.
         digital: bool,
+        /// Zoom speed, in the camera's own steps between its `GET_MIN` and
+        /// `GET_MAX`.
         speed: u8,
     },
     /// Relative focus or roll: direction (-1, 0, 1) and speed.
-    DirectionSpeed { direction: i8, speed: u8 },
+    DirectionSpeed {
+        /// For focus, 1 towards near and -1 towards infinity; for roll, 1
+        /// clockwise and -1 anticlockwise; 0 stops either.
+        direction: i8,
+        /// Speed, in the camera's own steps between its `GET_MIN` and
+        /// `GET_MAX`.
+        speed: u8,
+    },
     /// White balance component: blue and red.
-    WhiteBalance { blue: u16, red: u16 },
+    WhiteBalance {
+        /// The blue component, in the camera's own units.
+        blue: u16,
+        /// The red component, in the camera's own units.
+        red: u16,
+    },
 }
 
 /// A value that does not fit its control, or wire bytes that do not.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ValueError {
+    /// The value's variant does not match the control's wire shape, such
+    /// as a [`Value::PanTilt`] for a scalar control.
     #[error("value {value:?} does not match a {shape:?} control")]
-    WrongShape { value: Value, shape: Shape },
+    WrongShape {
+        /// The value that was offered.
+        value: Value,
+        /// The shape of the control it was offered to.
+        shape: Shape,
+    },
+    /// An integer that the control's wire field cannot hold. This checks
+    /// only the field's width and sign, not the camera's reported range.
     #[error("{value} does not fit a {}-byte {} field", .width.bytes(), if *.signed { "signed" } else { "unsigned" })]
     OutOfRange {
+        /// The integer that was offered.
         value: i64,
+        /// The width of the wire field.
         width: Width,
+        /// Whether the wire field is signed.
         signed: bool,
     },
+    /// A switch (an on/off control) was given something other than 0 or 1.
     #[error("{0} is not a valid switch value (0 or 1)")]
     NotASwitch(i64),
+    /// An auto-exposure mode with no bit or several bits set. A value
+    /// written to the camera must hold exactly one mode; see
+    /// [`crate::AeMode::is_single`].
     #[error("{0:#b} is not a single auto-exposure mode")]
     NotOneMode(i64),
+    /// An angle that is NaN, infinite, or too large to fit an `i32` of
+    /// arc-seconds (beyond about 596,523 degrees either way). The angle is
+    /// kept as text so the error can derive `Eq`.
     #[error("{0} degrees is not a usable angle")]
     BadDegrees(String),
+    /// Fewer wire bytes than the control's shape needs.
     #[error("expected {expected} bytes, got {got}")]
-    Short { expected: u16, got: usize },
+    Short {
+        /// The number of bytes the control's shape needs.
+        expected: u16,
+        /// The number of bytes there were.
+        got: usize,
+    },
     /// A number that is not an anti-flicker code (0 off, 1 50 Hz, 2 60 Hz,
     /// 3 auto); see [`crate::PowerLineFrequency`].
     #[error("{0} is not an anti-flicker code (0 off, 1 50 Hz, 2 60 Hz, 3 auto)")]
@@ -144,7 +208,7 @@ impl Value {
             },
             (Shape::Bitmap, Value::Int(v)) => {
                 let bytes = encode_int(v, Width::One, false)?;
-                if bytes[0].is_power_of_two() {
+                if AeMode::from_bits(bytes[0]).is_single() {
                     Ok(bytes)
                 } else {
                     Err(ValueError::NotOneMode(v))

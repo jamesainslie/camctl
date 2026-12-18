@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use camctl_uvc::{Control, Shape, Value};
+use camctl_uvc::{Control, Shape, Value, ValueError};
 
 #[test]
 fn the_catalog_is_complete_sorted_and_unambiguous() {
@@ -88,6 +88,26 @@ fn switches_and_mode_bitmaps_are_checked() {
     assert!(Value::Int(0b0011).encode(ae).is_err(), "two modes at once");
     assert!(Value::Int(0).encode(ae).is_err(), "no mode");
     assert!(Value::Int(0b0010).encode(ae).is_ok());
+}
+
+#[test]
+fn mode_bitmap_errors_say_what_is_wrong() {
+    let ae = Control::AeMode.spec().shape;
+    assert_eq!(
+        Value::Int(0b0011).encode(ae),
+        Err(ValueError::NotOneMode(0b0011))
+    );
+    assert_eq!(Value::Int(0).encode(ae), Err(ValueError::NotOneMode(0)));
+    assert!(matches!(
+        Value::Int(0x100).encode(ae),
+        Err(ValueError::OutOfRange { value: 0x100, .. })
+    ));
+    assert!(matches!(
+        Value::Int(-1).encode(ae),
+        Err(ValueError::OutOfRange { value: -1, .. })
+    ));
+    // A reserved bit on its own is still one bit, and is sent as is.
+    assert_eq!(Value::Int(0x80).encode(ae), Ok(vec![0x80]));
 }
 
 #[test]
