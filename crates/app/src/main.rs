@@ -188,8 +188,9 @@ fn choose_camera(unique_id: &str, cx: &mut App) {
     }
     prefs::set_camera(unique_id);
     let shell = cx.global::<Shell>();
-    // The switch under way opens whichever camera was chosen last.
-    if shell.phase.is_switching() {
+    // The switch under way opens whichever camera was chosen last, and
+    // quitting opens none.
+    if shell.phase.is_busy() {
         return;
     }
     let Some((handle, preview)) = shell.preview.clone() else {
@@ -395,7 +396,8 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
                 return;
             }
             // USB handles may be dead before any transfer says so.
-            if !shell.phase.is_switching()
+            // Mid-switch, the preview is the closing one.
+            if !shell.phase.is_busy()
                 && let Some((_, preview)) = shell.preview.clone()
             {
                 preview.update(cx, |p, cx| p.reconnect_controls("the Mac woke", cx));
@@ -451,7 +453,8 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
         }
         StatusEvent::ChooseCamera(unique_id) => choose_camera(&unique_id, cx),
         StatusEvent::Reconnect => {
-            if cx.global::<Shell>().phase.is_switching() {
+            // Mid-switch or quitting, the preview is closing already.
+            if cx.global::<Shell>().phase.is_busy() {
                 return;
             }
             events::record("reconnect asked for from the menu");
@@ -461,8 +464,8 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
             }
         }
         StatusEvent::ToggleSleep => {
-            // Mid-switch, the preview is the closing one.
-            if cx.global::<Shell>().phase.is_switching() {
+            // Mid-switch or quitting, the preview is the closing one.
+            if cx.global::<Shell>().phase.is_busy() {
                 return;
             }
             if let Some((_, preview)) = cx.global::<Shell>().preview.clone() {
