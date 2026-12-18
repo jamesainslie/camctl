@@ -215,7 +215,7 @@ pub const STEPS: &[Step] = &[
         title: "The bar at the narrowest window",
         covers: &["ux 7"],
         action: "Drag the preview window to its narrowest (320 pt).",
-        expect: "The bar hint ending '· ? for shortcuts' fits alongside the zoom slider and the pose readout, without clipping or overlap.",
+        expect: "The zoom slider, the pose readout and the Sleep button stay whole, without clipping or overlap. The hint, which starts with '? for shortcuts', is cut short with an ellipsis or gives way entirely.",
         ..BASE
     },
     Step {

@@ -100,6 +100,11 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ### Fixed
 
+- The bar under the video fits a narrow window. Its hint pushed the
+  pose readout and the Sleep button out of a window at its narrowest,
+  and clipped the Sleep button even at the default width. The hint now
+  starts with `? for shortcuts` and is cut short instead, and the zoom
+  slider narrows when it must.
 - camctl.app points the camera back where it was after the camera is
   plugged in again or wakes from its own sleep, rather than forgetting
   the pose. A Tiny 2 Lite runs a sweep of its own then that ignores the

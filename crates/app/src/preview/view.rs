@@ -409,14 +409,35 @@ impl Preview {
                 degrees(r.tilt)
             )
         });
+        // In a narrow window the hint and the zoom group shrink, in
+        // proportion to these weights times their widths, so the heavier
+        // one all but gives way first; the readout and the Sleep button
+        // keep their width. While the controls work the hint is only a
+        // reminder, so it goes first; otherwise it says what is wrong and
+        // the slider, which moves nothing then, goes first.
+        let (hint_shrink, zoom_shrink) = if matches!(link, LinkStatus::Up) {
+            (100., 1.)
+        } else {
+            (1., 100.)
+        };
         let zoom = self.zoom.as_ref().zip(motion).map(|(zoom, (_, factor))| {
             h_flex()
+                .flex_shrink(zoom_shrink)
+                .min_w(px(0.))
+                // Squeezed past its parts, it clips rather than overlapping.
+                .overflow_hidden()
                 .gap_2()
                 .items_center()
                 .child(Icon::new(IconName::ZoomIn).small())
-                .child(div().w(px(140.)).child(Slider::new(&zoom.state)))
-                .child(format!("{factor:.1}×"))
+                .child(
+                    div()
+                        .w(px(140.))
+                        .min_w(px(56.))
+                        .child(Slider::new(&zoom.state)),
+                )
+                .child(div().flex_none().child(format!("{factor:.1}×")))
         });
+        let pose = pose.map(|pose| div().flex_none().child(pose));
         Some(
             h_flex()
                 .h(px(36.))
@@ -432,9 +453,16 @@ impl Preview {
                 .child(div().flex_1())
                 .children(pose)
                 .when(!self.keeper.is_asleep(), |this| {
-                    this.child(div().text_color(hsla(0., 0., 1., 0.35)).child(hint(link)))
+                    this.child(
+                        div()
+                            .flex_shrink(hint_shrink)
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(hsla(0., 0., 1., 0.35))
+                            .child(hint(link)),
+                    )
                 })
-                .child(self.sleep_button(cx)),
+                .child(div().flex_none().child(self.sleep_button(cx))),
         )
     }
 }

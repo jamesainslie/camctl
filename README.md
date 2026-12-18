@@ -165,7 +165,7 @@ The preview is mirrored, as a mirror or a video call shows you, and every input 
 
 Zoom units are the camera's own (0 to 100 on the Tiny 2 Lite). When several inputs are held, a drag takes precedence over a pad button, and a pad button over the keyboard. Held input is released when the window loses focus, so a missed key-up cannot leave the camera moving.
 
-The bar below the video holds the zoom slider, the current magnification (1.0x to 4.0x), and the pan and tilt angles in degrees. Pan is shown with positive towards the right of the picture. While the controls work, the bar also reminds you of the inputs: "drag to look · click to aim · scroll to zoom · ? for shortcuts".
+The bar below the video holds the zoom slider, the current magnification (1.0x to 4.0x), and the pan and tilt angles in degrees. Pan is shown with positive towards the right of the picture. While the controls work, the bar also reminds you of the inputs: "? for shortcuts · drag to look · click to aim · scroll to zoom", cut short in a narrow window.
 
 Drag and click aiming require a camera that reports absolute pan and tilt with a readable range. Zoom inputs and the slider require absolute zoom. The pad shows only the buttons the camera supports.
 
