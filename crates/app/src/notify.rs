@@ -7,6 +7,9 @@
 //! `DeliverImmediately` where it matters) rather than using the block API,
 //! which coalesces.
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
@@ -46,10 +49,33 @@ define_class!(
         // matching the selector `NotificationObserver` registers.
         #[unsafe(method(notified:))]
         fn notified(&self, note: &NSNotification) {
-            (self.ivars().handler)(note);
+            // A panic must not unwind into the Objective-C code delivering
+            // the notification: AppKit catches it there and aborts camctl.
+            // The event is dropped and the relay keeps working.
+            let handler = &self.ivars().handler;
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(note))) {
+                dropped(&panic_text(payload.as_ref()));
+            }
         }
     }
 );
+
+/// What a panic said, from its payload.
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no message".to_owned())
+}
+
+/// Note in the app's log that a notification was dropped because its
+/// handler panicked. Tests leave the user's log alone.
+fn dropped(why: &str) {
+    if cfg!(not(test)) {
+        crate::events::record(&format!("a notification was dropped: {why}"));
+    }
+}
 
 impl Relay {
     fn new(handler: Handler) -> Retained<Self> {
@@ -165,6 +191,25 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some('b'));
         assert_eq!(rx.try_recv().ok(), Some('a'));
         assert!(rx.try_recv().is_err(), "unobserved names send nothing");
+    }
+
+    #[test]
+    fn a_handler_that_panics_drops_its_event_and_unwinds_no_further() {
+        // A panic may not unwind into the Objective-C code that delivered
+        // the notification: AppKit catches it there and aborts camctl.
+        let center = NSNotificationCenter::new();
+        let (tx, mut rx) = mpsc::unbounded();
+        let mut observer = NotificationObserver::new(tx);
+        observer.observe(
+            &center,
+            &NSString::from_str("camctl.test.bad"),
+            |_| -> char { panic!("a handler failed") },
+        );
+        observer.observe(&center, &NSString::from_str("camctl.test.good"), |_| 'g');
+        post(&center, "camctl.test.bad");
+        post(&center, "camctl.test.good");
+        assert_eq!(rx.try_recv().ok(), Some('g'), "the relay still works");
+        assert!(rx.try_recv().is_err(), "the failed event is dropped");
     }
 
     #[test]

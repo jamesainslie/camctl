@@ -46,8 +46,8 @@ use dispatch2::{
     DispatchObject, DispatchQueue, DispatchQueueAttr, DispatchRetained, dispatch_get_specific,
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
     AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDevicePosition,
@@ -352,9 +352,32 @@ pub fn device_notifications() -> (&'static NSString, &'static NSString) {
 /// notification's object. `None` for anything that is not a camera.
 #[must_use]
 pub fn unique_id_of(object: &AnyObject) -> Option<String> {
-    let device = object.downcast_ref::<AVCaptureDevice>()?;
+    if !is_kind_of(object, AVCaptureDevice::class()) {
+        return None;
+    }
+    // SAFETY: `object` is an AVCaptureDevice or a subclass of one, so it
+    // may be used as one; the reference keeps its lifetime.
+    let device = unsafe { &*std::ptr::from_ref(object).cast::<AVCaptureDevice>() };
     // SAFETY: a property read on a live device.
     Some(unsafe { device.uniqueID() }.to_string())
+}
+
+/// Whether `object` is an instance of `class` or of a subclass, found by
+/// walking its class chain in the runtime rather than asking it with
+/// `isKindOfClass:` (as `downcast_ref` does). In debug builds objc2 checks
+/// a message's type encoding before sending it, and the device a
+/// disconnect notification carries, AVFoundation's private
+/// `AVCaptureHALDevice`, declares `isKindOfClass:` as `b@:#`, which that
+/// check cannot parse: it panicked, and the panic aborted camctl.
+fn is_kind_of(object: &AnyObject, class: &AnyClass) -> bool {
+    let mut current = Some(object.class());
+    while let Some(c) = current {
+        if c == class {
+            return true;
+        }
+        current = c.superclass();
+    }
+    false
 }
 
 /// Every external and built-in video camera.
@@ -1318,6 +1341,19 @@ mod tests {
         unsafe { CStr::from_ptr(label.as_ptr()) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn kinds_are_found_up_the_class_chain() {
+        let s = objc2_foundation::NSMutableString::new();
+        assert!(is_kind_of(&s, NSString::class()));
+        assert!(is_kind_of(&s, NSObject::class()));
+        assert!(!is_kind_of(&s, NSNumber::class()));
+    }
+
+    #[test]
+    fn what_is_not_a_camera_has_no_unique_id() {
+        assert_eq!(unique_id_of(&NSString::from_str("not a camera")), None);
     }
 
     const WAIT: Duration = Duration::from_secs(10);
