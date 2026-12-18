@@ -75,6 +75,12 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   seconds later.
 - The menu bar icon no longer shows the camera as live after camctl
   gives up on a stream that sends no video.
+- Switching to another camera, or closing the preview, while a camera is
+  still opening cancels that open, so it no longer goes on to change the
+  camera's video format afterwards.
+- camctl changes one camera's format at a time, so two opens of the same
+  camera can no longer leave it streaming a format neither asked for, or
+  fail with a spurious format error.
 
 ## [0.1.3] - 2026-10-29
 

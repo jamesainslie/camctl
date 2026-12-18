@@ -4,16 +4,18 @@
 //!
 //! AVFoundation's device setup can take a while (and, with a misbehaving
 //! camera, hang), so sessions open on their own capture queue through
-//! [`Session::open`] and arrive back on the main thread. A session's
-//! `Drop` waits for its capture queue, so one is only ever dropped here
-//! once that queue is known to be idle: after `when_idle` fired, or just
-//! after it opened.
+//! [`Session::open`] and arrive back on the main thread, where they become
+//! a [`Session`]. The open's handle is held while it is in flight and
+//! dropped, cancelling it, when the preview closes or opens another
+//! session, so an abandoned open does not go on to set the camera's
+//! format. A session's `Drop` waits for its capture queue, so one is only
+//! ever dropped here once that queue is known to be idle: after
+//! `when_idle` fired, or just after it opened.
 
 use std::time::Duration;
 
 use camctl_capture::policy::Want;
-use camctl_capture::{CaptureError, Device, Frame, Opened, Session};
-use dispatch2::MainThreadBound;
+use camctl_capture::{CaptureError, Device, Frame, OpenHandle, Opened, Session};
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use futures::future::{Either, select};
@@ -139,6 +141,8 @@ pub(super) struct Stream {
     watch: Watch,
     /// The liveness timer, while streaming.
     watchdog: Option<Task<()>>,
+    /// The open in flight: dropping it cancels the open.
+    open: Option<OpenHandle>,
     /// Waits for a session opening on its capture queue.
     opening: Option<Task<()>>,
     /// Waits for a stuck session to stop before replacing it.
@@ -162,6 +166,7 @@ impl Stream {
             wake,
             watch: Watch::default(),
             watchdog: None,
+            open: None,
             opening: None,
             rebuild: None,
             closed: Vec::new(),
@@ -240,6 +245,9 @@ impl Stream {
                 let _ = stopped.send(());
             });
         } else if awaiting_open {
+            // Cancel the open: it skips what it has not started and
+            // reports back, and `stopped` fires once it has.
+            self.open = None;
             self.closed.push(stopped);
         } else {
             let _ = stopped.send(());
@@ -271,41 +279,28 @@ impl Preview {
     }
 
     /// Open a session off the UI thread; it arrives in `session_opened`.
-    /// Replacing the task drops a session that arrives for it late, on
-    /// this thread, which is safe: its queue has just gone idle.
+    /// Replacing the handle and the task cancels an open still in flight
+    /// and drops whatever it delivers, which is safe anywhere: a session
+    /// that has just opened never started.
     fn open_session(&mut self, source: Source, cx: &mut Context<Self>) {
         let first = matches!(source, Source::Device(_));
         let wake = self.stream.wake.clone();
         let wake = move || {
             let _ = wake.unbounded_send(());
         };
-        let (tx, rx) = oneshot::channel::<MainThreadBound<Result<Opened, CaptureError>>>();
-        let done = move |opened: Result<Opened, CaptureError>| {
-            // `Session::open` calls this on the main thread, which the
-            // session must stay on; the binding lets it travel through
-            // the channel without leaving.
-            if let Some(mtm) = MainThreadMarker::new() {
-                let _ = tx.send(MainThreadBound::new(opened, mtm));
-            } else {
-                trace("a capture session arrived off the main thread; dropped");
-            }
+        let (tx, rx) = oneshot::channel::<Result<Opened, CaptureError>>();
+        let done = move |opened| {
+            let _ = tx.send(opened);
         };
-        match source {
+        self.stream.open = Some(match source {
             Source::Device(device) => Session::open(device, WANT, wake, done),
             Source::Again(unique_id) => Session::open_unique_id(unique_id, WANT, wake, done),
-        }
+        });
         self.stream.phase = StreamPhase::Opening;
         self.stream.opening = Some(cx.spawn(async move |this, cx| {
             let Ok(opened) = rx.await else {
                 return;
             };
-            // Entity tasks run on the main thread, like `done`. Were it
-            // otherwise, dropping the binding hands the session back to
-            // the main thread to drop.
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let opened = opened.into_inner(mtm);
             let _ = this.update(cx, |this, cx| this.session_opened(opened, first, cx));
         }));
     }
@@ -318,9 +313,11 @@ impl Preview {
         first: bool,
         cx: &mut Context<Self>,
     ) {
+        self.stream.open = None;
         if self.stream.is_closing() {
-            // Closed meanwhile. A session that has just opened has nothing
-            // on its capture queue, so dropping it here does not block.
+            // Closed meanwhile, which cancelled the open. A session that
+            // opened all the same never started, so dropping it here does
+            // not block.
             drop(opened);
             self.stream.phase = StreamPhase::Closing {
                 awaiting_open: false,
@@ -333,8 +330,15 @@ impl Preview {
         self.stream.phase = StreamPhase::Stopped;
         match opened {
             Ok(Opened {
-                session, format, ..
+                pending, format, ..
             }) => {
+                // GPUI runs entity updates on the main thread, where a
+                // session belongs, so this always succeeds.
+                let Some(main_thread) = MainThreadMarker::new() else {
+                    trace("a capture session arrived off the main thread; dropped");
+                    return;
+                };
+                let session = pending.into_session(main_thread);
                 match format {
                     Ok(Some(c)) => trace(&format!(
                         "streaming {:?} {}x{}",
@@ -358,6 +362,9 @@ impl Preview {
                     self.camera_opened(cx);
                 }
             }
+            // Cannot happen: a closed open is handled above, and a
+            // replaced one's task, which would deliver here, is gone.
+            Err(CaptureError::Cancelled) => trace("camera open cancelled"),
             Err(CaptureError::NotConnected) => {
                 trace("camera no longer connected");
                 self.set_status(Status::NoCamera, cx);

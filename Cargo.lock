@@ -795,7 +795,6 @@ dependencies = [
  "camctl-core",
  "camctl-usb",
  "camctl-uvc",
- "dispatch2",
  "futures",
  "gpui-kit",
  "libc",

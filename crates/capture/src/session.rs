@@ -3,25 +3,50 @@
 //!
 //! # Threads
 //!
-//! None of the AVFoundation capture classes used here is bound to a thread:
-//! their headers put no main-thread (or main-actor) requirement on them,
-//! and Apple's guidance is to set a session up and start it on a private
-//! serial queue so the main queue is never blocked. What they do need is
-//! serialized access. A [`Session`] therefore stays on the thread that owns
-//! it (it is not `Send`), hops to its serial capture queue for the blocking
-//! calls, and [`Session::open`] builds one entirely on that queue before
-//! handing it, whole, to the main thread.
+//! A [`Session`] stays on the thread that owns it (it is not `Send`) and
+//! hops to its own serial capture queue for the blocking calls.
+//! [`Session::open`] builds one entirely on that queue and hands it back as
+//! a [`Pending`], which may cross threads but becomes a `Session` only on
+//! the main thread.
+//!
+//! Every value that carries AVFoundation objects to another thread
+//! (`SessionOnQueue`, `SourceToQueue`, [`Pending`]) is `Send` for the same
+//! reasons, taken from Apple's documented rules:
+//!
+//! 1. The capture classes used here (`AVCaptureSession`,
+//!    `AVCaptureDevice`, `AVCaptureDeviceInput`,
+//!    `AVCaptureVideoDataOutput`) are not bound to a thread. Their headers
+//!    mark none of them main-thread-only, and Apple's documentation for
+//!    `startRunning` says to set up and start a session on a serial queue
+//!    rather than the main queue, as its `AVCam` sample does.
+//! 2. Apple does not document them as safe to use from two threads at
+//!    once, so camctl never does: each is used by one thread or queue at a
+//!    time, and every hand-off goes through `dispatch_async` or
+//!    `dispatch_sync`, which order everything the sender did before
+//!    everything the receiver does.
+//! 3. An `AVCaptureDevice` is shared by every session on that camera.
+//!    `lockForConfiguration` gives exclusive access against other
+//!    applications, not against other threads of this one, so camctl
+//!    serializes its own configuration changes with a process-wide mutex
+//!    (see `exclusively`).
+//! 4. Retain and release are atomic, so a retain may be taken and released
+//!    on any thread.
 
+use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use block2::RcBlock;
 use camctl_uvc::UsbIdentity;
-use dispatch2::{DispatchObject, DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{
+    DispatchObject, DispatchQueue, DispatchQueueAttr, DispatchRetained, dispatch_get_specific,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
     AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDevicePosition,
@@ -60,6 +85,10 @@ pub enum CaptureError {
     /// The camera would not stream the chosen format; carries the reason.
     #[error("the camera refused the format: {0}")]
     Configure(String),
+    /// The open was cancelled (its [`OpenHandle`] was dropped or
+    /// cancelled) before it finished.
+    #[error("the camera open was cancelled")]
+    Cancelled,
 }
 
 /// One captured frame: an IOSurface-backed 420f `CVPixelBuffer`.
@@ -74,13 +103,20 @@ pub enum CaptureError {
 pub struct Frame(CFRetained<CVPixelBuffer>);
 
 // SAFETY: a `Frame` owns one retain of a CVPixelBuffer, a CoreFoundation
-// object whose retain and release (CFRetain, CFRelease) are atomic, so the
-// retain may be taken, moved and released on any thread. Its other
-// operations read immutable attributes (dimensions, pixel format). The
-// buffer comes from AVFoundation's buffer pool, which does not write to a
-// buffer it has delivered: the pool reuses it only once every retain on it
-// is released. Writing pixels needs the base address, a raw pointer whose
-// use is the writer's own unsafe obligation.
+// object whose retain and release are atomic, so the retain may be moved
+// to and released on any thread. A clone sent elsewhere shares the buffer
+// with this one, so this also relies on CoreVideo's own operations on a
+// buffer (reading its size and format, its attachments, and its
+// base-address lock count) being safe to call from several threads at
+// once. Apple hands one IOSurface-backed buffer to several threads as a
+// matter of course (the capture queue makes it, the renderer reads it),
+// but does not document attachment changes or the lock count as
+// internally synchronized. camctl never changes either: it reads the size
+// and format, which are fixed when the buffer is made, and hands the
+// buffer to GPUI's renderer, which reads it. The pixels themselves are
+// only reached through the base address, a raw pointer whose use is the
+// reader's or writer's own unsafe obligation, and AVFoundation's buffer
+// pool reuses a buffer only once every retain on it is released.
 unsafe impl Send for Frame {}
 
 impl Frame {
@@ -400,7 +436,8 @@ define_class!(
             let was_empty = shared.latest.put(Frame(buffer));
             shared.delivered.fetch_add(1, Ordering::Relaxed);
             if was_empty {
-                (shared.wake)();
+                // A panic must not unwind into AVFoundation's frames.
+                contained("wake", || (shared.wake)());
             }
         }
     }
@@ -448,10 +485,31 @@ fn frame_duration_at_most(ranges: &[RateRange], max_fps: f64) -> Option<CMTime> 
         })
 }
 
+/// Held around every change camctl makes to a device's configuration, in
+/// any session and on any thread. `lockForConfiguration` keeps other
+/// applications out but not other threads of this one, so without this two
+/// opens of one camera (or an open and [`Session::configure_for`]) could
+/// interleave their format and frame rate changes.
+static CONFIGURING: Mutex<()> = Mutex::new(());
+
+/// Run `f` while no other configuration change of this process runs.
+fn exclusively<T>(f: impl FnOnce() -> T) -> T {
+    // The mutex guards no data, so a panic while it was held leaves
+    // nothing inconsistent behind.
+    let _held = CONFIGURING.lock().unwrap_or_else(PoisonError::into_inner);
+    f()
+}
+
 /// Stream the format `policy::choose` picks for `want` from `device`, at
 /// the fastest supported rate no higher than [`PREVIEW_MAX_FPS`]. Blocks
-/// while the camera switches. See [`Session::configure_for`].
+/// while the camera switches, and while any other configuration change
+/// runs. See [`Session::configure_for`].
 fn configure(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureError> {
+    exclusively(|| configure_now(device, want))
+}
+
+/// [`configure`], with [`CONFIGURING`] held.
+fn configure_now(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureError> {
     if device.in_use_by_another_app() {
         return Ok(None);
     }
@@ -469,13 +527,14 @@ fn configure(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureEr
     // AVFoundation throws (NSInvalidArgumentException) for a format or
     // frame duration the device does not list; catch it rather than let
     // it unwind into Rust, and unlock either way.
-    let result = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: the device is locked for configuration, and the format
-        // comes from the device's own list.
+    let result = objc2::exception::catch(AssertUnwindSafe(|| {
+        // SAFETY: the device is locked for configuration, the format comes
+        // from the device's own list, and `CONFIGURING` keeps every other
+        // change camctl makes out until the duration below is set too.
         unsafe { av.setActiveFormat(format) };
         if let Some(duration) = duration {
             // SAFETY: still locked, and the duration comes from (or lies
-            // within) the format's own rate ranges.
+            // within) the rate ranges of the format just set.
             unsafe { av.setActiveVideoMinFrameDuration(duration) };
         }
     }));
@@ -489,12 +548,23 @@ fn configure(device: &Device, want: Want) -> Result<Option<Candidate>, CaptureEr
     }
 }
 
+/// Run a caller's callback where a panic must not unwind: in a dispatch
+/// block (dispatch2 runs those through an `extern "C"` function, which
+/// aborts the process on unwinding) or an AVFoundation delegate method.
+/// A panic is caught and reported on stderr; the panic hook has already
+/// printed its message.
+fn contained(what: &str, f: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        eprintln!("camctl-capture: the {what} callback panicked; carrying on");
+    }
+}
+
 /// The capture session, carried onto the capture queue.
 struct SessionOnQueue(Retained<AVCaptureSession>);
-// SAFETY: Apple documents startRunning and stopRunning as blocking calls to
-// make on a background serial queue, which is all this wrapper is used for.
-// Retain and release are atomic. `Session::drop` waits for the queue with
-// `exec_sync`, so every clone sent there is released before the session is.
+// SAFETY: as the module's Threads notes give: AVCaptureSession is not bound
+// to a thread, and Apple's documentation for startRunning and stopRunning
+// says to call them, as they block, on a serial queue, which is all this
+// wrapper carries a session to. Retain and release are atomic.
 unsafe impl Send for SessionOnQueue {}
 
 impl SessionOnQueue {
@@ -516,16 +586,14 @@ enum Source {
 
 /// A [`Source`] on its way to the capture queue.
 struct SourceToQueue(Source);
-// SAFETY: the only thread-bound content is the `Device`'s AVCaptureDevice,
-// and AVCaptureDevice is not bound to a thread: AVFoundation's headers put
-// no main-thread requirement on it, and Apple's capture samples (AVCam) open
-// and configure their devices on a private serial session queue rather
-// than the main thread, as the capture queue does here. A device is shared
-// process-wide anyway (AVFoundation updates its properties from its own
-// threads), and changes to its configuration are serialized by
-// lockForConfiguration, which `configure` holds around every change. Retain
-// and release are atomic, so a caller keeping a clone of the `Device` is
-// fine.
+// SAFETY: as the module's Threads notes give: the only thread-affine
+// content is the `Device`'s AVCaptureDevice, which is not bound to a
+// thread. The queue reads its properties and changes its configuration
+// only while holding `CONFIGURING`, the one thing that keeps the other
+// users of the shared device (other sessions, `configure_for` on another
+// thread) from changing it at the same time. A caller's own clone of the
+// `Device` only reads properties, which AVFoundation itself updates from
+// its own threads. Retain and release are atomic.
 unsafe impl Send for SourceToQueue {}
 
 impl SourceToQueue {
@@ -535,37 +603,40 @@ impl SourceToQueue {
     }
 }
 
-/// What [`Session::open_from`] builds on the capture queue: the parts of a
+/// What [`Session::open_from`] makes on the capture queue: the opened
 /// session and what configuring it did, or why it could not be opened.
-type Built = Result<(Parts, Result<Option<Candidate>, CaptureError>), CaptureError>;
-
-/// [`Built`] on its way back from the capture queue.
-struct BuiltFromQueue(Built);
-// SAFETY: the parts are made and configured on the capture queue, which is
-// done with them by the time they are sent: this value is the last thing
-// the queue's block produces, and the dispatch_async that carries it on
-// orders all of the block's work before the delivery block runs. Nothing
-// else holds them yet (the session is not running, so no frame callback can
-// run). AVCaptureSession, AVCaptureDeviceInput, AVCaptureVideoDataOutput
-// and AVCaptureDevice are not bound to a thread: AVFoundation's headers put
-// no main-thread requirement on them, and Apple's capture samples create a
-// session on the main thread and configure it on a private serial queue.
-// They only need access serialized, which handing every one of them over at
-// once provides. `FrameSink` is not MainThreadOnly and its ivars are Send
-// and Sync; the queue handle and `Arc<Shared>` are Send already.
-unsafe impl Send for BuiltFromQueue {}
-
-impl BuiltFromQueue {
-    /// Unwrap on the delivery queue; see [`SessionOnQueue::into_inner`].
-    fn into_inner(self) -> Built {
-        self.0
-    }
-}
+type Built = Result<(Pending, Result<Option<Candidate>, CaptureError>), CaptureError>;
 
 /// The label of every session's serial capture queue.
 const CAPTURE_QUEUE: &str = "us.ainslies.camctl.capture";
 
+/// The key a capture queue is tagged under: the queue's own address, which
+/// no other live queue has. See [`on_queue`].
+fn tag_key(queue: &DispatchQueue) -> NonNull<c_void> {
+    NonNull::from(queue).cast()
+}
+
+/// A new serial capture queue, tagged so [`on_queue`] can tell when it is
+/// the one running the caller.
+fn capture_queue() -> DispatchRetained<DispatchQueue> {
+    let queue = DispatchQueue::new(CAPTURE_QUEUE, DispatchQueueAttr::SERIAL);
+    // dispatch2 stores the boxed destructor as the context, which is never
+    // null; the context's value is not otherwise used.
+    queue.set_specific(tag_key(&queue).cast(), || {});
+    queue
+}
+
+/// Whether the caller is running on `queue`, a queue from
+/// [`capture_queue`]. Only that queue (and queues targeting it, which
+/// camctl makes none of) answers for its tag.
+fn on_queue(queue: &DispatchQueue) -> bool {
+    // SAFETY: dispatch_get_specific compares the key as a pointer and never
+    // dereferences it.
+    !unsafe { dispatch_get_specific(tag_key(queue)) }.is_null()
+}
+
 /// What a [`Session`] is made of, before it is pinned to a thread.
+#[derive(Debug)]
 struct Parts {
     capture: Retained<AVCaptureSession>,
     device: Device,
@@ -602,28 +673,35 @@ impl Parts {
         // SAFETY: a plain initializer.
         let output = unsafe { AVCaptureVideoDataOutput::new() };
         let settings = video_settings();
-        // SAFETY: setters on a live output. The settings name a pixel format
-        // the output supports, and the delegate and the serial queue it is
-        // called on are kept alive (by `Parts`, then `Session`) for as long
-        // as the output.
-        unsafe {
-            output.setAlwaysDiscardsLateVideoFrames(true);
-            output.setVideoSettings(Some(&settings));
-            output.setSampleBufferDelegate_queue(
-                Some(ProtocolObject::from_ref(&*sink)),
-                Some(&queue),
-            );
-        }
-        // SAFETY: a live session, not running; the matching commit follows
-        // on every path.
-        unsafe { capture.beginConfiguration() };
-        let added = add_input_and_output(&capture, &input, &output);
-        let mirrored = added && mirror(&output);
-        // SAFETY: balances the begin above.
-        unsafe { capture.commitConfiguration() };
-        if !added {
+        // An Objective-C exception from any of these (a rejected video
+        // setting, say) would abort the process unwinding out of a dispatch
+        // block; catch it and report the session as refused.
+        let set_up = objc2::exception::catch(AssertUnwindSafe(|| {
+            // SAFETY: setters on a live output. The settings name a pixel
+            // format the output supports, and the delegate and the serial
+            // queue it is called on are kept alive (by `Parts`, then
+            // `Session`) for as long as the output.
+            unsafe {
+                output.setAlwaysDiscardsLateVideoFrames(true);
+                output.setVideoSettings(Some(&settings));
+                output.setSampleBufferDelegate_queue(
+                    Some(ProtocolObject::from_ref(&*sink)),
+                    Some(&queue),
+                );
+            }
+            // SAFETY: a live session, not running; the matching commit
+            // follows unless something threw, in which case the session is
+            // thrown away.
+            unsafe { capture.beginConfiguration() };
+            let added = add_input_and_output(&capture, &input, &output);
+            let mirrored = added && mirror(&output);
+            // SAFETY: balances the begin above.
+            unsafe { capture.commitConfiguration() };
+            (added, mirrored)
+        }));
+        let Ok((true, mirrored)) = set_up else {
             return Err(CaptureError::Session);
-        }
+        };
         Ok(Parts {
             capture,
             device,
@@ -665,27 +743,60 @@ fn add_input_and_output(
     true
 }
 
+/// The steps of an open, each skipped once `cancelled` is set: `find` the
+/// camera, `build` a session for it, then `configure` the camera. A
+/// cancelled open reports [`CaptureError::Cancelled`] and leaves the
+/// camera's format alone.
+fn staged<D, P, F>(
+    cancelled: &AtomicBool,
+    find: impl FnOnce() -> Result<D, CaptureError>,
+    build: impl FnOnce(D) -> Result<P, CaptureError>,
+    configure: impl FnOnce(&P) -> F,
+) -> Result<(P, F), CaptureError> {
+    let go_on = || {
+        if cancelled.load(Ordering::Acquire) {
+            Err(CaptureError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    go_on()?;
+    let device = find()?;
+    go_on()?;
+    let parts = build(device)?;
+    go_on()?;
+    let format = configure(&parts);
+    Ok((parts, format))
+}
+
 /// Find the camera `source` names and build a configured session for it,
-/// on the capture queue (see [`Session::open_from`]).
+/// on the capture queue (see [`Session::open_from`]), unless the open is
+/// `cancelled` first.
 fn open_on_queue(
     source: Source,
     want: Want,
     wake: Wake,
     queue: DispatchRetained<DispatchQueue>,
+    cancelled: &AtomicBool,
 ) -> Built {
-    if authorization() != Authorization::Authorized {
-        return Err(CaptureError::NotAuthorized);
-    }
-    let device = match source {
-        Source::Device(device) => device,
-        Source::UniqueId(id) => devices()
-            .into_iter()
-            .find(|d| d.unique_id == id)
-            .ok_or(CaptureError::NotConnected)?,
-    };
-    let parts = Parts::build(device, wake, queue)?;
-    let format = configure(&parts.device, want);
-    Ok((parts, format))
+    staged(
+        cancelled,
+        || {
+            if authorization() != Authorization::Authorized {
+                return Err(CaptureError::NotAuthorized);
+            }
+            match source {
+                Source::Device(device) => Ok(device),
+                Source::UniqueId(id) => devices()
+                    .into_iter()
+                    .find(|d| d.unique_id == id)
+                    .ok_or(CaptureError::NotConnected),
+            }
+        },
+        |device| Parts::build(device, wake, queue),
+        |parts| configure(&parts.device, want),
+    )
+    .map(|(parts, format)| (Pending(parts), format))
 }
 
 /// Run `build` on `work`, then hand what it made to `done` on `deliver`.
@@ -701,24 +812,99 @@ fn hop<T: Send + 'static>(
     });
 }
 
+/// A session opened by [`Session::open`], on its way to the main thread.
+///
+/// It is `Send`, so any channel can carry it, but only the main thread can
+/// turn it into a [`Session`] ([`Pending::into_session`]). One dropped
+/// without being turned into a session releases the camera on whatever
+/// thread drops it, without blocking: it never started.
+///
+/// ```
+/// fn send<T: Send>() {}
+/// send::<camctl_capture::Pending>();
+/// send::<Result<camctl_capture::Opened, camctl_capture::CaptureError>>();
+/// ```
+#[derive(Debug)]
+pub struct Pending(Parts);
+
+// SAFETY: as the module's Threads notes give. The parts are made and
+// configured on the capture queue, which is done with them once it sends
+// them: a `Pending` is the last thing the queue's block makes, and the
+// dispatch_async that carries it to the delivery queue orders all of that
+// work before anything the receiver does. None of the AVFoundation objects
+// in it is bound to a thread, and from then on one thread at a time has
+// them: whoever holds the `Pending`, and then the main thread, which alone
+// makes a `Session` of it. No frame callback can run meanwhile, as the
+// session has not started. `FrameSink` is not MainThreadOnly and its ivars
+// are Send and Sync; the queue handle and `Arc<Shared>` are Send already.
+// Dropping one anywhere only releases retains, which is atomic; `Parts` has
+// no Drop of its own.
+unsafe impl Send for Pending {}
+
+impl Pending {
+    /// The session, stopped, for the main thread to keep. Call
+    /// [`Session::start`] to stream.
+    #[must_use]
+    pub fn into_session(self, _main_thread: MainThreadMarker) -> Session {
+        Session::from_parts(self.0)
+    }
+
+    /// The camera opened.
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        &self.0.device
+    }
+}
+
 /// A session built by [`Session::open`] or [`Session::open_unique_id`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Opened {
-    /// The session, stopped. Call [`Session::start`] to stream.
-    pub session: Session,
+    /// The session, stopped, to make a [`Session`] of on the main thread.
+    pub pending: Pending,
     /// What configuring the camera for the `want` passed in did, as
     /// [`Session::configure_for`] reports it. An error here leaves the
     /// session usable, streaming whatever format the camera already had.
     pub format: Result<Option<Candidate>, CaptureError>,
 }
 
+/// An open in flight, from [`Session::open`]. Dropping it, or calling
+/// [`OpenHandle::cancel`], cancels the open.
+///
+/// A cancelled open skips every step it has not started (finding the
+/// camera, opening it, setting its format), so it does not change the
+/// camera's format unless it was already doing so, and its `done` gets
+/// [`CaptureError::Cancelled`] in place of a session. A cancel made on the
+/// main thread before `done` is called always wins, since both run there.
+#[derive(Debug)]
+#[must_use = "dropping the handle cancels the open"]
+pub struct OpenHandle {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl OpenHandle {
+    fn new() -> OpenHandle {
+        OpenHandle {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Cancel the open, as dropping the handle does.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// A running (or stopped) capture from one camera.
 ///
 /// A `Session` stays on the thread that made it (the main thread, in the
-/// app). Dropping one waits for its capture queue with `exec_sync`, which
-/// would trap if it ran on that queue, so a `Session` is not `Send` and
-/// cannot be moved there:
+/// app); it is not `Send`:
 ///
 /// ```compile_fail,E0277
 /// fn send<T: Send>() {}
@@ -731,12 +917,13 @@ pub struct Session {
     output: Retained<AVCaptureVideoDataOutput>,
     /// Whether frames arrive mirrored left to right, as a mirror shows you.
     mirrored: bool,
-    _sink: Retained<FrameSink>,
+    sink: Retained<FrameSink>,
     queue: DispatchRetained<DispatchQueue>,
     shared: Arc<Shared>,
     /// Keeps `Session` off other threads (it is neither `Send` nor `Sync`)
-    /// whatever its other fields are, since `Drop` relies on never running
-    /// on the capture queue.
+    /// whatever its other fields are. `Drop` copes with running on the
+    /// capture queue anyway (see [`on_queue`]), since a thread can run
+    /// blocks for several queues.
     _pinned: PhantomData<*const ()>,
 }
 
@@ -744,39 +931,46 @@ impl Session {
     /// Build a stopped session for `device`, on this thread. Blocks while
     /// AVFoundation opens the camera; [`Session::open`] does not. `wake` is
     /// called (on the capture queue) when a frame arrives and none is
-    /// waiting to be taken.
+    /// waiting to be taken. It must not block on the thread that owns the
+    /// session; a panic in it is caught and reported on stderr.
     pub fn new(
         device: Device,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Session, CaptureError> {
-        let queue = DispatchQueue::new(CAPTURE_QUEUE, DispatchQueueAttr::SERIAL);
-        Parts::build(device, Box::new(wake), queue).map(Session::from_parts)
+        Parts::build(device, Box::new(wake), capture_queue()).map(Session::from_parts)
     }
 
     /// Open `device` without blocking the calling thread: build a session
     /// for it and configure it for `want` (as [`Session::configure_for`]
     /// does) on the session's own serial capture queue, then call `done`
-    /// with the result on the main thread, from the main dispatch queue.
-    /// The session comes back stopped.
+    /// with the result. The session comes back stopped, as a [`Pending`]
+    /// for the main thread to make a [`Session`] of.
+    ///
+    /// `done` runs on the main thread, from the main dispatch queue, and
+    /// only once the main thread services that queue (an AppKit or GPUI
+    /// run loop does). Blocking the main thread to wait for it (a channel's
+    /// blocking receive, `block_on`) therefore deadlocks: wait for it
+    /// asynchronously instead. A panic in `done` is caught and reported on
+    /// stderr.
+    ///
+    /// Dropping the returned handle cancels the open (see [`OpenHandle`]).
+    /// Before opening a camera again, drop or stop any session already on
+    /// it, so the two do not fight over its format.
     ///
     /// `wake` is called on the capture queue, as for [`Session::new`].
-    /// `done` runs only once the main thread services the main queue (an
-    /// AppKit or GPUI run loop does); it is `Send` because it travels
-    /// through the capture queue, but it is only ever called on the main
-    /// thread, which is where the `Session` it receives must stay.
     pub fn open(
         device: Device,
         want: Want,
         wake: impl Fn() + Send + Sync + 'static,
         done: impl FnOnce(Result<Opened, CaptureError>) + Send + 'static,
-    ) {
+    ) -> OpenHandle {
         Self::open_from(
             Source::Device(device),
             want,
             Box::new(wake),
             DispatchQueue::main().retain(),
             done,
-        );
+        )
     }
 
     /// [`Session::open`] for whichever connected camera has `unique_id`,
@@ -788,14 +982,14 @@ impl Session {
         want: Want,
         wake: impl Fn() + Send + Sync + 'static,
         done: impl FnOnce(Result<Opened, CaptureError>) + Send + 'static,
-    ) {
+    ) -> OpenHandle {
         Self::open_from(
             Source::UniqueId(unique_id.into()),
             want,
             Box::new(wake),
             DispatchQueue::main().retain(),
             done,
-        );
+        )
     }
 
     /// The asynchronous open, delivering to `deliver` (the main queue,
@@ -806,19 +1000,38 @@ impl Session {
         wake: Wake,
         deliver: DispatchRetained<DispatchQueue>,
         done: impl FnOnce(Result<Opened, CaptureError>) + Send + 'static,
+    ) -> OpenHandle {
+        let queue = capture_queue();
+        let handle = OpenHandle::new();
+        Self::open_on(&queue, source, want, wake, deliver, &handle, done);
+        handle
+    }
+
+    /// [`Session::open_from`] on a given capture queue.
+    fn open_on(
+        queue: &DispatchQueue,
+        source: Source,
+        want: Want,
+        wake: Wake,
+        deliver: DispatchRetained<DispatchQueue>,
+        handle: &OpenHandle,
+        done: impl FnOnce(Result<Opened, CaptureError>) + Send + 'static,
     ) {
-        let queue = DispatchQueue::new(CAPTURE_QUEUE, DispatchQueueAttr::SERIAL);
         let source = SourceToQueue(source);
-        let frames_queue = queue.clone();
+        let frames_queue = queue.retain();
+        let before_steps = handle.cancelled.clone();
+        let at_delivery = handle.cancelled.clone();
         hop(
-            &queue,
+            queue,
             deliver,
-            move || BuiltFromQueue(open_on_queue(source.into_inner(), want, wake, frames_queue)),
-            move |built: BuiltFromQueue| {
-                done(built.into_inner().map(|(parts, format)| Opened {
-                    session: Session::from_parts(parts),
-                    format,
-                }));
+            move || open_on_queue(source.into_inner(), want, wake, frames_queue, &before_steps),
+            move |built: Built| {
+                let opened = if at_delivery.load(Ordering::Acquire) {
+                    Err(CaptureError::Cancelled)
+                } else {
+                    built.map(|(pending, format)| Opened { pending, format })
+                };
+                contained("done", move || done(opened));
             },
         );
     }
@@ -839,7 +1052,7 @@ impl Session {
             device,
             output,
             mirrored,
-            _sink: sink,
+            sink,
             queue,
             shared,
             _pinned: PhantomData,
@@ -850,7 +1063,9 @@ impl Session {
     /// supported rate no higher than 30 fps. Leaves the format alone while
     /// another app is using the camera, since changing it would change
     /// their stream too. Returns what is being streamed when camctl set it.
-    /// Blocks while the camera switches.
+    /// Blocks while the camera switches, and while another session (or an
+    /// open in flight) configures a camera, since camctl makes one
+    /// configuration change at a time.
     pub fn configure_for(&self, want: Want) -> Result<Option<Candidate>, CaptureError> {
         configure(&self.device, want)
     }
@@ -903,9 +1118,10 @@ impl Session {
 
     /// Run `f` on the capture queue after everything already queued there
     /// (a stop, say) has finished. Lets a caller wait for a stuck camera
-    /// without blocking its own thread.
+    /// without blocking its own thread. A panic in `f` is caught and
+    /// reported on stderr.
     pub fn when_idle(&self, f: impl FnOnce() + Send + 'static) {
-        self.queue.exec_async(f);
+        self.queue.exec_async(move || contained("when_idle", f));
     }
 
     /// Frames delivered by AVFoundation since the session was built.
@@ -923,22 +1139,52 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // `Session` is not Send (see `_pinned`), so it is never dropped on
-        // the capture queue itself, where exec_sync would trap. (`Parts`
-        // has no Drop, so an open that fails on the queue is safe there.)
-        let session = SessionOnQueue(self.capture.clone());
-        self.queue.exec_sync(move || {
-            let session = session.into_inner();
-            // SAFETY: as in `stop`: a live, retained AVCaptureSession, and
-            // stopRunning has no other preconditions.
-            unsafe { session.stopRunning() }
-        });
-        // SAFETY: clearing the delegate with a nil queue is allowed.
-        unsafe { self.output.setSampleBufferDelegate_queue(None, None) };
-        // A barrier: any callback already queued finishes before the sink
-        // and the shared state are released.
-        self.queue.exec_sync(|| {});
+        halt(
+            &self.queue,
+            &self.capture,
+            &self.output,
+            (self.sink.clone(), self.shared.clone()),
+        );
     }
+}
+
+/// Stop `capture`, whose frames `output` delivers on `queue`, and detach
+/// the output's delegate; `keep` (the delegate and what it uses) is
+/// released only once no frame callback can still be running.
+///
+/// From any other thread this waits for the queue. On the queue itself,
+/// where waiting for it would trap (a thread can run blocks for several
+/// queues, so a `Session` can be dropped there), it stops inline instead:
+/// nothing else runs on a serial queue meanwhile, and `keep` goes in a
+/// block after any callback already queued.
+fn halt(
+    queue: &DispatchQueue,
+    capture: &AVCaptureSession,
+    output: &AVCaptureVideoDataOutput,
+    keep: impl Send + 'static,
+) {
+    if on_queue(queue) {
+        // SAFETY: a live session, and stopRunning has no other
+        // preconditions. Called on the capture queue, where it belongs.
+        unsafe { capture.stopRunning() };
+        // SAFETY: clearing the delegate with a nil queue is allowed.
+        unsafe { output.setSampleBufferDelegate_queue(None, None) };
+        queue.exec_async(move || drop(keep));
+        return;
+    }
+    let session = SessionOnQueue(objc2::Message::retain(capture));
+    queue.exec_sync(move || {
+        let session = session.into_inner();
+        // SAFETY: as in `stop`: a live, retained AVCaptureSession, and
+        // stopRunning has no other preconditions.
+        unsafe { session.stopRunning() }
+    });
+    // SAFETY: clearing the delegate with a nil queue is allowed.
+    unsafe { output.setSampleBufferDelegate_queue(None, None) };
+    // A barrier: any callback already queued finishes before the sink and
+    // the shared state are released.
+    queue.exec_sync(|| {});
+    drop(keep);
 }
 
 /// Ask `output`'s video connection for mirrored frames, so the preview
@@ -1008,14 +1254,26 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    const WANT: Want = Want {
+        width: 960,
+        height: 540,
+        max_width: 1920,
+    };
+
+    /// A camera no Mac has.
+    fn missing() -> Source {
+        Source::UniqueId("0xnot-a-camera".to_owned())
+    }
+
     #[test]
     fn hop_builds_on_the_work_queue_and_delivers_on_the_other() {
         let work = DispatchQueue::new("test.camctl.work", DispatchQueueAttr::SERIAL);
         let deliver = DispatchQueue::new("test.camctl.deliver", DispatchQueueAttr::SERIAL);
         let (tx, rx) = mpsc::channel();
         hop(&work, deliver, current_label, move |built: String| {
-            tx.send((built, current_label()))
-                .expect("the test waits for this message");
+            // Never panic here: dispatch blocks cannot unwind. If the test
+            // gave up waiting, the message just goes nowhere.
+            let _ = tx.send((built, current_label()));
         });
         let (built_on, delivered_on) = rx.recv_timeout(WAIT).expect("done runs");
         assert_eq!(built_on, "test.camctl.work");
@@ -1032,8 +1290,12 @@ mod tests {
         hop(
             &work,
             deliver.clone(),
-            move || built_tx.send(()).expect("the test waits for this message"),
-            move |()| done_tx.send(()).expect("the test waits for this message"),
+            move || {
+                let _ = built_tx.send(());
+            },
+            move |()| {
+                let _ = done_tx.send(());
+            },
         );
         built_rx.recv_timeout(WAIT).expect("build runs");
         // Let the work queue finish handing over before checking.
@@ -1047,19 +1309,13 @@ mod tests {
     fn opening_a_camera_that_is_not_connected_reports_why_on_the_delivery_queue() {
         let deliver = DispatchQueue::new("test.camctl.deliver", DispatchQueueAttr::SERIAL);
         let (tx, rx) = mpsc::channel();
-        Session::open_from(
-            Source::UniqueId("0xnot-a-camera".to_owned()),
-            Want {
-                width: 960,
-                height: 540,
-                max_width: 1920,
-            },
+        let _open = Session::open_from(
+            missing(),
+            WANT,
             Box::new(|| {}),
             deliver,
             move |opened: Result<Opened, CaptureError>| {
-                let error = opened.err();
-                tx.send((error, current_label()))
-                    .expect("the test waits for this message");
+                let _ = tx.send((opened.err(), current_label()));
             },
         );
         let (error, delivered_on) = rx.recv_timeout(WAIT).expect("done runs");
@@ -1071,6 +1327,260 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(delivered_on, "test.camctl.deliver");
+    }
+
+    #[test]
+    fn a_panic_in_done_does_not_take_the_process_down() {
+        let deliver = DispatchQueue::new("test.camctl.deliver", DispatchQueueAttr::SERIAL);
+        let (tx, rx) = mpsc::channel();
+        let _open = Session::open_from(
+            missing(),
+            WANT,
+            Box::new(|| {}),
+            deliver.clone(),
+            move |_opened: Result<Opened, CaptureError>| {
+                let _ = tx.send(());
+                panic!("a caller's bug");
+            },
+        );
+        rx.recv_timeout(WAIT).expect("done runs");
+        // Wait for the delivery block to finish unwinding: had the panic
+        // escaped it, the process would have aborted here.
+        deliver.exec_sync(|| {});
+    }
+
+    #[test]
+    fn a_panic_in_a_callback_on_a_queue_is_contained() {
+        let queue = capture_queue();
+        let (tx, rx) = mpsc::channel();
+        queue.exec_async(move || {
+            contained("test", || panic!("a caller's bug"));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(WAIT)
+            .expect("the block carries on after the panic");
+    }
+
+    #[test]
+    fn an_open_cancelled_before_its_queue_runs_it_reports_cancelled() {
+        let queue = capture_queue();
+        queue.suspend();
+        let deliver = DispatchQueue::new("test.camctl.deliver", DispatchQueueAttr::SERIAL);
+        let (tx, rx) = mpsc::channel();
+        let open = OpenHandle::new();
+        Session::open_on(
+            &queue,
+            missing(),
+            WANT,
+            Box::new(|| {}),
+            deliver,
+            &open,
+            move |opened: Result<Opened, CaptureError>| {
+                let _ = tx.send(opened.err());
+            },
+        );
+        open.cancel();
+        queue.resume();
+        // Not NotConnected: it never looked for the camera.
+        let error = rx.recv_timeout(WAIT).expect("done runs");
+        assert!(matches!(error, Some(CaptureError::Cancelled)), "{error:?}");
+    }
+
+    #[test]
+    fn dropping_the_handle_before_delivery_reports_cancelled() {
+        let queue = capture_queue();
+        let deliver = DispatchQueue::new("test.camctl.deliver", DispatchQueueAttr::SERIAL);
+        deliver.suspend();
+        let (tx, rx) = mpsc::channel();
+        let open = OpenHandle::new();
+        Session::open_on(
+            &queue,
+            missing(),
+            WANT,
+            Box::new(|| {}),
+            deliver.clone(),
+            &open,
+            move |opened: Result<Opened, CaptureError>| {
+                let _ = tx.send(opened.err());
+            },
+        );
+        // The open has run and its result waits on the delivery queue.
+        queue.exec_sync(|| {});
+        drop(open);
+        deliver.resume();
+        let error = rx.recv_timeout(WAIT).expect("done runs");
+        assert!(matches!(error, Some(CaptureError::Cancelled)), "{error:?}");
+    }
+
+    /// Run [`staged`] with steps that log themselves, cancelling the open
+    /// while the step named `cancel_in` runs (or before any, for "start").
+    fn steps_run(cancel_in: &str) -> (Vec<&'static str>, Result<(), CaptureError>) {
+        let cancelled = AtomicBool::new(cancel_in == "start");
+        let ran = std::cell::RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            ran.borrow_mut().push(name);
+            if name == cancel_in {
+                cancelled.store(true, Ordering::Release);
+            }
+        };
+        let result = staged(
+            &cancelled,
+            || {
+                step("find");
+                Ok(())
+            },
+            |()| {
+                step("build");
+                Ok(())
+            },
+            |()| step("configure"),
+        )
+        .map(|((), ())| ());
+        (ran.into_inner(), result)
+    }
+
+    #[test]
+    fn a_cancelled_open_skips_every_step_it_has_not_started() {
+        let cancelled = |r: &Result<(), CaptureError>| matches!(r, Err(CaptureError::Cancelled));
+        let (ran, result) = steps_run("start");
+        assert!(ran.is_empty() && cancelled(&result), "{ran:?} {result:?}");
+        let (ran, result) = steps_run("find");
+        assert!(ran == ["find"] && cancelled(&result), "{ran:?} {result:?}");
+        // Cancelled once the session is built: the camera's format is
+        // left alone.
+        let (ran, result) = steps_run("build");
+        assert!(
+            ran == ["find", "build"] && cancelled(&result),
+            "{ran:?} {result:?}"
+        );
+        let (ran, result) = steps_run("never");
+        assert!(
+            ran == ["find", "build", "configure"] && result.is_ok(),
+            "{ran:?} {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_capture_queue_knows_when_it_is_running_the_caller() {
+        let queue = capture_queue();
+        let other = capture_queue();
+        assert!(!on_queue(&queue), "the test thread is not the queue");
+        let (tx, rx) = mpsc::channel();
+        let (inner, outer) = (queue.clone(), other.clone());
+        queue.exec_async(move || {
+            let _ = tx.send((on_queue(&inner), on_queue(&outer)));
+        });
+        let (mine, theirs) = rx.recv_timeout(WAIT).expect("the block runs");
+        assert!(mine, "the queue sees its own tag");
+        assert!(!theirs, "and not another capture queue's");
+    }
+
+    /// A session's AVFoundation objects, without a camera, for `halt`.
+    struct Stoppable {
+        capture: Retained<AVCaptureSession>,
+        output: Retained<AVCaptureVideoDataOutput>,
+        sink: Retained<FrameSink>,
+        shared: Arc<Shared>,
+    }
+
+    // SAFETY: as the module's Threads notes give for `Pending`: none of
+    // these classes is bound to a thread, and the tests use the value on
+    // one thread at a time, handing it over through dispatch.
+    unsafe impl Send for Stoppable {}
+
+    impl Stoppable {
+        /// A stopped session and an output delivering to `queue`.
+        fn new(queue: &DispatchQueue) -> Stoppable {
+            let shared = Arc::new(Shared {
+                latest: LatestSlot::default(),
+                delivered: AtomicU64::new(0),
+                wake: Box::new(|| {}),
+            });
+            let sink = FrameSink::new(shared.clone());
+            // SAFETY: plain initializers.
+            let (capture, output) =
+                unsafe { (AVCaptureSession::new(), AVCaptureVideoDataOutput::new()) };
+            // SAFETY: the delegate and its serial queue outlive the output's
+            // use of them: `halt` detaches the delegate.
+            unsafe {
+                output.setSampleBufferDelegate_queue(
+                    Some(ProtocolObject::from_ref(&*sink)),
+                    Some(queue),
+                );
+            }
+            Stoppable {
+                capture,
+                output,
+                sink,
+                shared,
+            }
+        }
+
+        /// `halt` the session, as `Session::drop` does; returns whether
+        /// the output's delegate was detached.
+        fn halt(self, queue: &DispatchQueue) -> bool {
+            halt(
+                queue,
+                &self.capture,
+                &self.output,
+                (self.sink.clone(), self.shared.clone()),
+            );
+            // SAFETY: a property read on a live output.
+            unsafe { self.output.sampleBufferDelegate() }.is_none()
+        }
+    }
+
+    #[test]
+    fn a_session_halts_from_another_thread() {
+        let queue = capture_queue();
+        assert!(Stoppable::new(&queue).halt(&queue));
+    }
+
+    #[test]
+    fn a_session_halts_on_its_own_capture_queue_without_trapping() {
+        let queue = capture_queue();
+        let session = Stoppable::new(&queue);
+        let (tx, rx) = mpsc::channel();
+        let inner = queue.clone();
+        queue.exec_async(move || {
+            let _ = tx.send(session.halt(&inner));
+        });
+        let detached = rx.recv_timeout(WAIT).expect("halt returns on its queue");
+        assert!(detached);
+        // The kept parts go in a block after it; let that run too.
+        queue.exec_sync(|| {});
+    }
+
+    #[test]
+    fn configuration_changes_never_overlap() {
+        let inside = Arc::new(AtomicU64::new(0));
+        let most = Arc::new(AtomicU64::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (inside, most) = (inside.clone(), most.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        exclusively(|| {
+                            let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(2));
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("no thread panics");
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panic_while_configuring_does_not_wedge_later_changes() {
+        let panicked = std::thread::spawn(|| exclusively(|| panic!("a bug mid-change"))).join();
+        assert!(panicked.is_err());
+        assert_eq!(exclusively(|| 7), 7);
     }
 
     #[expect(
