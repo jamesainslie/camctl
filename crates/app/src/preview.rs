@@ -496,7 +496,7 @@ impl Preview {
         self.session = None;
         self.running = false;
         let wake = self.wake.clone();
-        match Session::new(&device, move || {
+        match Session::new(device, move || {
             let _ = wake.unbounded_send(());
         }) {
             Ok(session) => {
@@ -1949,7 +1949,7 @@ impl Render for Preview {
         let interactive = self.motion.is_some() && !self.asleep();
 
         let picture: AnyElement = match (&self.frame, self.message()) {
-            (Some(frame), None) => surface(frame.pixel_buffer())
+            (Some(frame), None) => surface(frame.clone().into_pixel_buffer())
                 .object_fit(ObjectFit::Cover)
                 .size_full()
                 .into_any_element(),
