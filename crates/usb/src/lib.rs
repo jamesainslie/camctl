@@ -14,8 +14,10 @@
 //!
 //! macOS only: device matching relies on IOKit location IDs.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
+use camctl_core::identity::UsbIdentity;
 use camctl_uvc::{Camera, Request, Topology, Transport, TransportError, parse_configuration};
 use nusb::MaybeFuture;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
@@ -32,6 +34,9 @@ pub enum UsbError {
     List(#[source] nusb::Error),
     #[error("could not open the camera")]
     Open(#[source] nusb::Error),
+    /// No UVC camera with this identity is connected.
+    #[error("{0} is not on the bus")]
+    NotFound(UsbIdentity),
     #[error("could not read the active configuration")]
     Configuration(#[source] nusb::ActiveConfigurationError),
     #[error(transparent)]
@@ -54,10 +59,18 @@ pub struct CameraInfo {
 impl CameraInfo {
     /// Product name, or "VID:PID" when the device has none.
     #[must_use]
-    pub fn name(&self) -> String {
-        self.product
-            .clone()
-            .unwrap_or_else(|| format!("{:04x}:{:04x}", self.vendor_id, self.product_id))
+    pub fn name(&self) -> Cow<'_, str> {
+        display_name(self.product.as_deref(), self.vendor_id, self.product_id)
+    }
+
+    /// The camera's location and USB IDs.
+    #[must_use]
+    pub fn identity(&self) -> UsbIdentity {
+        UsbIdentity {
+            location: self.location_id,
+            vendor_id: self.vendor_id,
+            product_id: self.product_id,
+        }
     }
 
     /// Open the camera and parse its configuration descriptor.
@@ -72,6 +85,24 @@ impl CameraInfo {
             },
         ))
     }
+}
+
+/// `product`, or "VID:PID" without one.
+fn display_name(product: Option<&str>, vendor_id: u16, product_id: u16) -> Cow<'_, str> {
+    product.map_or_else(
+        || Cow::Owned(format!("{vendor_id:04x}:{product_id:04x}")),
+        Cow::Borrowed,
+    )
+}
+
+/// Find the UVC camera at `identity` (its location, vendor ID and product
+/// ID must all match) and open it. Blocking.
+pub fn open_at(identity: UsbIdentity) -> Result<Camera<UsbTransport>, UsbError> {
+    list_cameras()?
+        .iter()
+        .find(|c| c.identity() == identity)
+        .ok_or(UsbError::NotFound(identity))?
+        .open()
 }
 
 fn read_topology(device: &nusb::Device) -> Result<Topology, UsbError> {
@@ -183,6 +214,27 @@ mod tests {
             map_error(TransferError::Cancelled),
             TransportError::Timeout
         ));
+    }
+
+    #[test]
+    fn a_named_camera_lends_its_name() {
+        let name = display_name(Some("OBSBOT Tiny 2 Lite"), 0x3564, 0xfef9);
+        assert!(matches!(name, Cow::Borrowed("OBSBOT Tiny 2 Lite")));
+    }
+
+    #[test]
+    fn an_unnamed_camera_is_named_by_its_ids() {
+        assert_eq!(display_name(None, 0x046d, 0x085e), "046d:085e");
+    }
+
+    #[test]
+    fn a_camera_missing_from_the_bus_says_where_it_was_looked_for() {
+        let err = UsbError::NotFound(UsbIdentity {
+            location: 0x0012_2400,
+            vendor_id: 0x3564,
+            product_id: 0xfef9,
+        });
+        assert_eq!(err.to_string(), "3564:fef9 at 0x00122400 is not on the bus");
     }
 
     #[test]
