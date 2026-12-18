@@ -2,7 +2,13 @@
 
 #![expect(clippy::float_cmp, reason = "clamped positions are exact by design")]
 
-use camctl_core::motion::{Fov, Limits, Motion, Rig, Speeds, Stick, sleep_aim};
+use camctl_core::motion::{Fov, Limits, Motion, PanDirection, Rig, Speeds, Stick, sleep_aim};
+
+/// The OBSBOT Tiny 2 Lite's lens: 67.2 degrees horizontal, 1x to 4x zoom.
+const TINY_2_LITE_LENS: Fov = Fov {
+    horizontal_degrees: 67.2,
+    max_zoom_factor: 4.0,
+};
 
 fn rig(pan: f64, tilt: f64) -> Rig {
     Rig {
@@ -12,7 +18,7 @@ fn rig(pan: f64, tilt: f64) -> Rig {
         pan_limits: Limits::new(-130.0, 130.0),
         tilt_limits: Limits::new(-90.0, 90.0),
         zoom_limits: Limits::new(0.0, 100.0),
-        pan_sign: -1.0,
+        pan_direction: PanDirection::LeftPositive,
     }
 }
 
@@ -24,7 +30,7 @@ const SPEEDS: Speeds = Speeds {
 };
 
 fn motion(pan: f64, tilt: f64) -> Motion {
-    Motion::new(rig(pan, tilt), SPEEDS, Fov::OBSBOT_TINY_2_LITE)
+    Motion::new(rig(pan, tilt), SPEEDS, TINY_2_LITE_LENS)
 }
 
 #[test]

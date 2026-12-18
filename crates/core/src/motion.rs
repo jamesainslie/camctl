@@ -8,7 +8,7 @@
 //! targets at once; the motor's own lag eases the camera to rest.
 //!
 //! Everything here is in view terms: right, up and in are positive. The
-//! camera's pan sign maps that onto its axis.
+//! camera's pan direction maps that onto its axis.
 //!
 //! Nothing here panics on bad input: non-finite values are ignored and
 //! ranges are clamped without `f64::clamp` (which panics when inverted).
@@ -73,9 +73,31 @@ pub struct Rig {
     pub pan_limits: Limits,
     pub tilt_limits: Limits,
     pub zoom_limits: Limits,
-    /// +1 if positive pan turns the camera right (the UVC convention),
-    /// -1 if it turns left.
-    pub pan_sign: f64,
+    /// Which way positive pan turns the camera.
+    pub pan_direction: PanDirection,
+}
+
+/// Which way a camera turns for positive pan values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PanDirection {
+    /// Positive pan turns right: the UVC convention.
+    #[default]
+    RightPositive,
+    /// Positive pan turns left (OBSBOT cameras).
+    LeftPositive,
+}
+
+impl PanDirection {
+    /// +1 for [`PanDirection::RightPositive`], -1 for
+    /// [`PanDirection::LeftPositive`]: multiplies a rightward turn into
+    /// the camera's pan sign, and back.
+    #[must_use]
+    pub const fn sign(self) -> f64 {
+        match self {
+            PanDirection::RightPositive => 1.0,
+            PanDirection::LeftPositive => -1.0,
+        }
+    }
 }
 
 /// Top speeds, and how long it takes to reach them.
@@ -95,18 +117,13 @@ pub struct Speeds {
 /// zoom range magnifies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fov {
+    /// Horizontal field of view at the widest zoom, in degrees.
     pub horizontal_degrees: f64,
+    /// Magnification at the top of the zoom range; 1.0 for no zoom.
     pub max_zoom_factor: f64,
 }
 
 impl Fov {
-    /// 67.2 degrees horizontal (4:3) and 1x to 4x digital zoom, per
-    /// OBSBOT's published specifications.
-    pub const OBSBOT_TINY_2_LITE: Fov = Fov {
-        horizontal_degrees: 67.2,
-        max_zoom_factor: 4.0,
-    };
-
     /// A guess for cameras camctl knows nothing about: a common webcam
     /// width, and no assumption about what the zoom range magnifies.
     pub const TYPICAL_WEBCAM: Fov = Fov {
@@ -260,7 +277,7 @@ impl Motion {
         let pan = self
             .rig
             .pan_limits
-            .clamp(self.rig.pan + self.rig.pan_sign * delta[0]);
+            .clamp(self.rig.pan + self.rig.pan_direction.sign() * delta[0]);
         let tilt = self.rig.tilt_limits.clamp(self.rig.tilt + delta[1]);
         let zoom = self.rig.zoom_limits.clamp(self.rig.zoom + delta[2]);
         let aimed = (pan - self.rig.pan).abs() > EPSILON || (tilt - self.rig.tilt).abs() > EPSILON;
@@ -327,7 +344,7 @@ impl Motion {
         let pan = self
             .rig
             .pan_limits
-            .clamp(self.rig.pan + self.rig.pan_sign * turn_right);
+            .clamp(self.rig.pan + self.rig.pan_direction.sign() * turn_right);
         let tilt = self.rig.tilt_limits.clamp(new_tilt);
         if (pan - self.rig.pan).abs() <= EPSILON && (tilt - self.rig.tilt).abs() <= EPSILON {
             return None;
@@ -378,7 +395,7 @@ impl Motion {
 /// Where a sleeping camera points: pan centred and tilt as far down as it
 /// goes, so the lens faces the desk or its own base. `sleep_tilt` replaces
 /// the bottom of the tilt range for cameras that will not go there (see
-/// [`crate::quirks::sleep_tilt`]). Pan and tilt are in degrees, camera
+/// [`crate::quirks::CameraQuirks::sleep_tilt`]). Pan and tilt are in degrees, camera
 /// sign, each held inside its limits. A non-finite `sleep_tilt` is ignored.
 #[must_use]
 pub fn sleep_aim(pan_limits: Limits, tilt_limits: Limits, sleep_tilt: Option<f64>) -> (f64, f64) {

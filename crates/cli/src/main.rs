@@ -105,7 +105,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Point { pan, tilt } => {
-            let sign = camctl_core::quirks::pan_sign(info.vendor_id);
+            let sign = camctl_core::quirks::quirks(info.vendor_id, info.product_id)
+                .pan
+                .sign();
             cam.set(
                 Control::PanTiltAbsolute,
                 Value::pan_tilt_from_degrees(pan * sign, tilt)?,
@@ -149,7 +151,7 @@ fn main() -> Result<()> {
             ) else {
                 bail!("the camera reports an unusable pan and tilt range");
             };
-            let quirk = camctl_core::quirks::sleep_tilt(info.vendor_id, info.product_id);
+            let quirk = camctl_core::quirks::quirks(info.vendor_id, info.product_id).sleep_tilt;
             let (pan, tilt) = sleep_aim(pan, tilt, quirk);
             cam.set(
                 Control::PanTiltAbsolute,
