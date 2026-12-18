@@ -89,7 +89,7 @@ fn the_queue_coalesces_writes_behind_one_in_flight() {
     let (open, gate) = mpsc::channel();
     let (started_tx, started) = mpsc::channel();
     let camera = Camera::new(
-        parse_configuration(TINY2_LITE).unwrap(),
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
         GatedTransport {
             writes: writes.clone(),
             started: Mutex::new(started_tx),
@@ -137,7 +137,10 @@ fn failed_writes_are_reported_with_their_control() {
             Err(TransportError::Disconnected)
         }
     }
-    let camera = Camera::new(parse_configuration(TINY2_LITE).unwrap(), Broken);
+    let camera = Camera::new(
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
+        Broken,
+    );
     let (tx, rx) = mpsc::channel();
     let queue = ControlQueue::spawn(camera, move |event| {
         if let QueueEvent::Wrote(outcome) = event {
@@ -164,7 +167,7 @@ fn dropping_the_queue_stops_its_worker_and_releases_the_camera() {
     }
     let token = Arc::new(());
     let camera = Camera::new(
-        parse_configuration(TINY2_LITE).unwrap(),
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
         Tokened(token.clone()),
     );
     let queue = ControlQueue::spawn(camera, |_| {});
@@ -209,7 +212,7 @@ fn reads_run_after_the_writes_pending_with_them() {
     let (open, gate) = mpsc::channel();
     let (started_tx, started) = mpsc::channel();
     let camera = Camera::new(
-        parse_configuration(TINY2_LITE).unwrap(),
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
         GatedRecording {
             log: log.clone(),
             started: Mutex::new(started_tx),
@@ -246,4 +249,187 @@ fn repeated_reads_of_one_control_collapse() {
         vec![Control::PanTiltAbsolute, Control::ZoomAbsolute]
     );
     assert!(p.drain_reads().is_empty());
+}
+
+/// Records the start of every transfer, then holds it until the test opens
+/// the gate. The worker drops `alive` when it exits, which the test sees as
+/// a disconnected channel.
+struct GatedAttempts {
+    attempts: Arc<Mutex<Vec<&'static str>>>,
+    started: Mutex<mpsc::Sender<()>>,
+    gate: Mutex<mpsc::Receiver<()>>,
+    #[expect(dead_code, reason = "held for its drop")]
+    alive: mpsc::Sender<()>,
+}
+
+impl GatedAttempts {
+    fn hold(&self, kind: &'static str) -> Result<(), TransportError> {
+        self.attempts.lock().expect("attempts lock").push(kind);
+        // The test may have stopped listening; a lost signal is harmless.
+        let _ = self.started.lock().expect("started lock").send(());
+        self.gate
+            .lock()
+            .expect("gate lock")
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| TransportError::Timeout)
+    }
+}
+
+impl Transport for GatedAttempts {
+    fn control_in(&self, _req: &Request) -> Result<Vec<u8>, TransportError> {
+        self.hold("read")?;
+        Ok(vec![42, 0])
+    }
+    fn control_out(&self, _req: &Request, _data: &[u8]) -> Result<(), TransportError> {
+        self.hold("write")
+    }
+}
+
+/// A queue over a [`GatedAttempts`] camera, with the handles a test needs.
+struct Gated {
+    queue: ControlQueue,
+    attempts: Arc<Mutex<Vec<&'static str>>>,
+    started: mpsc::Receiver<()>,
+    open: mpsc::Sender<()>,
+    exited: mpsc::Receiver<()>,
+}
+
+fn gated() -> Gated {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let (open, gate) = mpsc::channel();
+    let (started_tx, started) = mpsc::channel();
+    let (alive, exited) = mpsc::channel();
+    let camera = Camera::new(
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
+        GatedAttempts {
+            attempts: attempts.clone(),
+            started: Mutex::new(started_tx),
+            gate: Mutex::new(gate),
+            alive,
+        },
+    );
+    let queue = ControlQueue::spawn(camera, |_| {});
+    Gated {
+        queue,
+        attempts,
+        started,
+        open,
+        exited,
+    }
+}
+
+#[test]
+fn close_returns_while_a_transfer_is_blocked() {
+    let g = gated();
+    g.queue.set(Control::ZoomAbsolute, Value::Int(1));
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.close();
+    assert_eq!(
+        g.exited.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the worker is still in its transfer"
+    );
+    g.open.send(()).unwrap();
+    assert_eq!(
+        g.exited.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the worker exits on its own once the transfer ends"
+    );
+    assert_eq!(*g.attempts.lock().unwrap(), ["write"]);
+}
+
+#[test]
+fn shutdown_stops_after_the_transfer_in_flight() {
+    let g = gated();
+    // Hold a first write, then queue a batch of two writes and a read.
+    g.queue.set(Control::ZoomAbsolute, Value::Int(1));
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.set(Control::Gain, Value::Int(3));
+    g.queue.set(Control::ZoomAbsolute, Value::Int(2));
+    g.queue.read(Control::ZoomAbsolute);
+    // Let the first write finish; the worker drains the batch and starts
+    // its first write.
+    g.open.send(()).unwrap();
+    g.started.recv_timeout(Duration::from_secs(5)).unwrap();
+    g.queue.close();
+    g.open.send(()).unwrap();
+    assert_eq!(
+        g.exited.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the worker exits without waiting on the rest of the batch"
+    );
+    assert_eq!(
+        *g.attempts.lock().unwrap(),
+        ["write", "write"],
+        "nothing after the transfer in flight is sent"
+    );
+}
+
+#[test]
+fn aim_degrees_sends_pan_and_tilt_in_arc_seconds() {
+    let (tx, rx) = mpsc::channel();
+    let queue = ControlQueue::spawn(accepting_camera(), move |event| {
+        if let QueueEvent::Wrote(outcome) = event {
+            let _ = tx.send(outcome);
+        }
+    });
+    queue.aim_degrees(10.0, -5.5).unwrap();
+    let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome.control, Control::PanTiltAbsolute);
+    assert_eq!(
+        outcome.value,
+        Value::PanTilt {
+            pan: 36_000,
+            tilt: -19_800
+        }
+    );
+    assert!(outcome.result.is_ok());
+}
+
+#[test]
+fn aim_degrees_refuses_an_unusable_angle_and_queues_nothing() {
+    let (tx, rx) = mpsc::channel();
+    let queue = ControlQueue::spawn(accepting_camera(), move |event| {
+        if let QueueEvent::Wrote(outcome) = event {
+            let _ = tx.send(outcome);
+        }
+    });
+    assert!(queue.aim_degrees(f64::NAN, 0.0).is_err());
+    assert!(queue.aim_degrees(0.0, f64::INFINITY).is_err());
+    // A later request is the first thing written.
+    queue.zoom(7);
+    let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome.control, Control::ZoomAbsolute);
+}
+
+#[test]
+fn zoom_sends_an_absolute_zoom() {
+    let (tx, rx) = mpsc::channel();
+    let queue = ControlQueue::spawn(accepting_camera(), move |event| {
+        if let QueueEvent::Wrote(outcome) = event {
+            let _ = tx.send(outcome);
+        }
+    });
+    queue.zoom(30);
+    let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome.control, Control::ZoomAbsolute);
+    assert_eq!(outcome.value, Value::Int(30));
+    assert!(outcome.result.is_ok());
+}
+
+/// A camera whose every write succeeds.
+fn accepting_camera() -> Camera<impl Transport + Send + 'static> {
+    struct Accepting;
+    impl Transport for Accepting {
+        fn control_in(&self, _req: &Request) -> Result<Vec<u8>, TransportError> {
+            Err(TransportError::Stall)
+        }
+        fn control_out(&self, _req: &Request, _data: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+    Camera::new(
+        parse_configuration(TINY2_LITE).expect("the Tiny 2 Lite fixture parses"),
+        Accepting,
+    )
 }
