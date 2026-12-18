@@ -9,7 +9,7 @@ use clap::error::ErrorKind;
 
 use super::*;
 use crate::commands::Hold;
-use crate::exit::{Exit, exit_for};
+use crate::exit::{Exit, Signal, exit_for};
 
 // ---- the command line ----------------------------------------------------
 
@@ -360,16 +360,22 @@ const ZOOM_MOVE: u16 = 0x0c00;
 const PAN_TILT: u16 = 0x0d00;
 const FOCUS: u16 = 0x0600;
 
-/// Answers GETs from a table and records SETs. Anything unanswered, and
-/// any SET to a selector in `refuse`, stalls. A GET in `silent` times out,
-/// and so do the first `lost_sets` SETs, after the camera took them.
+/// The SETs a [`Fake`] has seen: the selector and the bytes of each.
+type Sets = Rc<RefCell<Vec<(u16, Vec<u8>)>>>;
+
+/// Answers GETs from a table and records every SET sent. Anything
+/// unanswered, and any SET to a selector in `refuse`, stalls. A GET in
+/// `silent` times out, and so do the first `lost_sets` SETs, after the
+/// camera took them. `released` is how many SETs had gone out when the
+/// last [`FakeHold`] was dropped.
 #[derive(Default)]
 struct Fake {
     answers: HashMap<(RequestCode, u16), Vec<u8>>,
     refuse: HashSet<u16>,
     silent: HashSet<(RequestCode, u16)>,
     lost_sets: Cell<usize>,
-    sets: RefCell<Vec<(u16, Vec<u8>)>>,
+    sets: Sets,
+    released: Rc<Cell<Option<usize>>>,
 }
 
 impl Fake {
@@ -418,10 +424,10 @@ impl Transport for Fake {
     }
 
     fn control_out(&self, req: &Request, data: &[u8]) -> Result<(), TransportError> {
+        self.sets.borrow_mut().push((req.value, data.to_vec()));
         if self.refuse.contains(&req.value) {
             return Err(TransportError::Stall);
         }
-        self.sets.borrow_mut().push((req.value, data.to_vec()));
         let lost = self.lost_sets.get();
         if lost > 0 {
             self.lost_sets.set(lost - 1);
@@ -436,7 +442,7 @@ impl Transport for Fake {
 #[derive(Debug, Clone, Copy)]
 struct Script {
     finish: bool,
-    caught: Option<Exit>,
+    caught: Option<Signal>,
     panic: bool,
 }
 
@@ -449,22 +455,32 @@ impl Script {
 }
 
 /// A [`Hold`] that waits for nothing and logs the waits asked of it.
+/// Dropped, it notes in `released` how many of the camera's `sets` had
+/// gone out.
 struct FakeHold {
     script: Script,
     waits: Rc<RefCell<Vec<Duration>>>,
+    sets: Sets,
+    released: Rc<Cell<Option<usize>>>,
+}
+
+impl Drop for FakeHold {
+    fn drop(&mut self) {
+        self.released.set(Some(self.sets.borrow().len()));
+    }
 }
 
 impl Hold for FakeHold {
-    fn wait(&mut self, duration: Duration) -> bool {
+    fn wait(&mut self, duration: Duration) -> Option<Signal> {
         self.waits.borrow_mut().push(duration);
         assert!(!self.script.panic, "the wait panicked");
-        self.script.finish
+        (!self.script.finish).then_some(Signal::Interrupt)
     }
 
-    fn caught(&self) -> Option<Exit> {
+    fn caught(&self) -> Option<Signal> {
         self.script
             .caught
-            .or((!self.script.finish).then_some(Exit::Interrupted))
+            .or((!self.script.finish).then_some(Signal::Interrupt))
     }
 }
 
@@ -525,6 +541,8 @@ fn run_on(
                 Ok(Box::new(FakeHold {
                     script,
                     waits: Rc::clone(&waits),
+                    sets: Rc::clone(&fake.sets),
+                    released: Rc::clone(&fake.released),
                 }))
             },
             saved: &|| saved,
@@ -717,8 +735,10 @@ fn a_timed_move_sends_its_own_stop() {
     );
     ran.result.unwrap();
     assert_eq!(ran.holds, [Duration::from_millis(300)]);
-    // Signals are caught from before the move is sent.
+    // Signals are caught from before the move is sent until after the
+    // stop.
     assert_eq!(ran.catches, [0]);
+    assert_eq!(fake.released.get(), Some(2));
     assert_eq!(
         fake.sets(),
         [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
@@ -753,9 +773,9 @@ fn an_interrupted_move_still_stops() {
 #[test]
 fn a_signal_after_the_wait_is_still_reported_after_the_stop() {
     for (caught, exit, words) in [
-        (Exit::Interrupted, Exit::Interrupted, "interrupted"),
-        (Exit::Terminated, Exit::Terminated, "terminated"),
-        (Exit::HungUp, Exit::HungUp, "hung up"),
+        (Signal::Interrupt, Exit::Interrupted, "interrupted"),
+        (Signal::Terminate, Exit::Terminated, "terminated"),
+        (Signal::HangUp, Exit::HungUp, "hung up"),
     ] {
         let fake = Fake::default();
         let cam = Camera::new(parse_configuration(FIXTURE).unwrap(), &fake);
@@ -794,10 +814,30 @@ fn a_move_whose_write_failed_is_still_stopped() {
     );
     assert_eq!(exit_for(&ran.result.unwrap_err()), Exit::Device);
     assert!(ran.holds.is_empty());
+    // The stop went out while signals were still caught.
+    assert_eq!(fake.released.get(), Some(2));
     assert_eq!(
         fake.sets(),
         [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]
     );
+}
+
+#[test]
+fn a_move_the_camera_refused_is_not_stopped() {
+    // A stall means the camera did not take the move, so there is nothing
+    // to stop, and a stop it would refuse too only muddles the error.
+    let mut fake = Fake::default();
+    fake.refuse.insert(ZOOM_MOVE);
+    let ran = run_with(
+        &fake,
+        TINY,
+        &["set", "zoom-move", "1,3", "--for", "1s"],
+        None,
+        true,
+    );
+    assert_eq!(exit_for(&ran.result.unwrap_err()), Exit::Rejected);
+    assert!(ran.holds.is_empty());
+    assert_eq!(fake.sets(), [(ZOOM_MOVE, vec![1, 0, 3])]);
 }
 
 #[test]
@@ -818,6 +858,8 @@ fn a_panic_during_a_move_still_stops_it() {
         )
     }));
     assert!(panicked.is_err());
+    // The stop went out while signals were still caught.
+    assert_eq!(fake.released.get(), Some(2));
     assert_eq!(
         fake.sets(),
         [(ZOOM_MOVE, vec![1, 0, 3]), (ZOOM_MOVE, vec![0, 0, 3])]

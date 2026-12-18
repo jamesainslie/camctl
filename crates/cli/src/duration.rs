@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 /// The longest duration [`parse`] takes. A camera crosses its whole range
-/// in seconds, and anything longer than [`std::time::Instant`] can reach
-/// would panic in the wait.
+/// in seconds, so anything longer is almost certainly a typo. This is a
+/// product limit: the wait itself copes with any duration.
 const LONGEST: Duration = Duration::from_hours(1);
 
 /// Parse a positive duration of at most an hour: a number followed by

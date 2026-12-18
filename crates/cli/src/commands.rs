@@ -19,7 +19,7 @@ use camctl_uvc::{
 };
 use serde_json::json;
 
-use crate::exit::{self, Exit};
+use crate::exit::{self, Signal};
 use crate::explain;
 use crate::values::{self, degrees, format};
 
@@ -187,12 +187,11 @@ pub struct SetRequest {
 /// the move is sent, and dropped only after its stop, so a signal at any
 /// point in between still lets camctl send the stop before it exits.
 pub trait Hold {
-    /// Wait `duration`, or until a signal arrives; false when one cut the
-    /// wait short.
-    fn wait(&mut self, duration: Duration) -> bool;
-    /// How camctl should exit for the signal caught since this hold was
-    /// made, if any.
-    fn caught(&self) -> Option<Exit>;
+    /// Wait `duration`, or until a signal arrives: the signal that cut the
+    /// wait short, or `None` when the wait ran its course.
+    fn wait(&mut self, duration: Duration) -> Option<Signal>;
+    /// The signal caught since this hold was made, if any.
+    fn caught(&self) -> Option<Signal>;
 }
 
 /// Starts a [`Hold`] for a timed move.
@@ -252,20 +251,24 @@ pub fn set<T: Transport>(
         stop: Some(values::stopped(value)),
         selector,
     };
-    write(cam, c, value, selector)?;
-    let finished = hold.wait(duration);
-    moving.stop().with_context(|| format!("stopping {key}"))?;
-    match hold.caught() {
-        None if finished => Ok(()),
-        caught => {
-            let exit = caught.unwrap_or(Exit::Interrupted);
-            let what = match exit {
-                Exit::Terminated => "terminated",
-                Exit::HungUp => "hung up",
-                _ => "interrupted",
-            };
-            Err(exit::signalled(exit, format!("{what}; {key} stopped")))
+    if let Err(e) = write(cam, c, value, selector) {
+        // A camera that refused the move never started it, and would
+        // refuse the stop too: sending one only adds a confusing error.
+        if refused(&e) {
+            moving.disarm();
         }
+        return Err(e);
+    }
+    let cut = hold.wait(duration);
+    moving.stop().with_context(|| format!("stopping {key}"))?;
+    // A signal that arrives during the stop ends camctl too, once the
+    // stop is out.
+    match cut.or_else(|| hold.caught()) {
+        None => Ok(()),
+        Some(signal) => Err(exit::signalled(
+            signal,
+            format!("{}; {key} stopped", signal.words()),
+        )),
     }
 }
 
@@ -316,9 +319,24 @@ fn read_back<T: Transport>(
     Ok(())
 }
 
+/// Whether `e` says the camera refused (stalled) a request, rather than
+/// failing to answer one it may have carried out.
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<CameraError>(),
+            Some(CameraError::Request {
+                source: TransportError::Stall,
+                ..
+            })
+        )
+    })
+}
+
 /// A move that has been, or is about to be, sent. [`Moving::stop`] sends
 /// its stop; if that never happens, because a write failed or something
-/// panicked, dropping it sends the stop instead.
+/// panicked, dropping it sends the stop instead, unless
+/// [`Moving::disarm`] said the move never started.
 struct Moving<'a, T: Transport> {
     cam: &'a Camera<T>,
     control: Control,
@@ -335,6 +353,11 @@ impl<T: Transport> Moving<'_, T> {
             None => Ok(()),
         }
     }
+
+    /// Forget the stop: the camera refused the move, so it never started.
+    fn disarm(mut self) {
+        self.stop = None;
+    }
 }
 
 impl<T: Transport> Drop for Moving<'_, T> {
@@ -342,11 +365,13 @@ impl<T: Transport> Drop for Moving<'_, T> {
         if let Some(stop) = self.stop.take()
             && let Err(e) = self.cam.set(self.control, stop)
         {
-            eprintln!(
+            // eprintln! panics when stderr fails, and a panic in a drop
+            // during unwinding aborts.
+            exit::complain(format_args!(
                 "camctl: stopping {}: {:#}",
                 self.control.key(),
                 anyhow::Error::from(e)
-            );
+            ));
         }
     }
 }
