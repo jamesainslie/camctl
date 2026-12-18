@@ -342,11 +342,12 @@ impl<T: Transport> Drop for Moving<'_, T> {
         if let Some(stop) = self.stop.take()
             && let Err(e) = self.cam.set(self.control, stop)
         {
-            eprintln!(
+            // A panic here, while unwinding, would abort.
+            exit::complain(format_args!(
                 "camctl: stopping {}: {:#}",
                 self.control.key(),
                 anyhow::Error::from(e)
-            );
+            ));
         }
     }
 }

@@ -4,6 +4,9 @@
 //! chain for the first cause it knows: a [`Fail`] raised by the CLI itself,
 //! a [`CameraError`], a [`UsbError`] or a value that did not parse.
 
+use std::fmt;
+use std::io::{self, Write as _};
+
 use camctl_usb::UsbError;
 use camctl_uvc::{CameraError, ParseValueError, TransportError, ValueError};
 
@@ -92,6 +95,21 @@ pub fn rejected(message: impl Into<String>) -> anyhow::Error {
 /// [`Exit::Terminated`] or [`Exit::HungUp`].
 pub fn signalled(exit: Exit, message: impl Into<String>) -> anyhow::Error {
     fail(exit, message)
+}
+
+/// Print `line` to stderr on camctl's way out. After the terminal has
+/// closed, stderr may be a terminal that fails every write or a pipe with
+/// no reader. Neither may cost camctl the exit status that says why it
+/// stopped, so a failed write is ignored, and so is SIGPIPE from then on.
+pub fn complain(line: impl fmt::Display) {
+    // SAFETY: SIG_IGN installs no handler, so no code runs in a signal
+    // context. camctl is about to exit, and nothing after this relies on
+    // SIGPIPE ending it.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    // Nowhere is left to report a failure to: the exit status says it.
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 fn fail(exit: Exit, message: impl Into<String>) -> anyhow::Error {

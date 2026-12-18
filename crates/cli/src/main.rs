@@ -223,7 +223,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("camctl: {e:#}");
+            exit::complain(format_args!("camctl: {e:#}"));
             ExitCode::from(exit::exit_for(&e).code())
         }
     }
