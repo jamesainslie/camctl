@@ -838,6 +838,7 @@ name = "camctl-core"
 version = "0.1.3"
 dependencies = [
  "camctl-uvc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

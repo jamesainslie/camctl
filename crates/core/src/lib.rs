@@ -7,6 +7,7 @@ pub mod health;
 pub mod identity;
 pub mod motion;
 pub mod pose;
+pub mod probe;
 mod queue;
 pub mod quirks;
 pub mod selection;
