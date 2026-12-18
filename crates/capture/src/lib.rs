@@ -7,7 +7,7 @@ mod session;
 mod slot;
 
 pub use session::{
-    Authorization, CaptureError, Device, DeviceKind, Frame, Session, authorization,
+    Authorization, CaptureError, Device, DeviceKind, Frame, Opened, Session, authorization,
     device_notifications, devices, encoding_of, request_access, unique_id_of,
 };
 
