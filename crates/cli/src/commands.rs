@@ -252,7 +252,14 @@ pub fn set<T: Transport>(
         stop: Some(values::stopped(value)),
         selector,
     };
-    write(cam, c, value, selector)?;
+    if let Err(e) = write(cam, c, value, selector) {
+        // A camera that refused the move never started it, and would
+        // refuse the stop too: sending one only adds a confusing error.
+        if refused(&e) {
+            moving.disarm();
+        }
+        return Err(e);
+    }
     let finished = hold.wait(duration);
     moving.stop().with_context(|| format!("stopping {key}"))?;
     match hold.caught() {
@@ -316,9 +323,24 @@ fn read_back<T: Transport>(
     Ok(())
 }
 
+/// Whether `e` says the camera refused (stalled) a request, rather than
+/// failing to answer one it may have carried out.
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<CameraError>(),
+            Some(CameraError::Request {
+                source: TransportError::Stall,
+                ..
+            })
+        )
+    })
+}
+
 /// A move that has been, or is about to be, sent. [`Moving::stop`] sends
 /// its stop; if that never happens, because a write failed or something
-/// panicked, dropping it sends the stop instead.
+/// panicked, dropping it sends the stop instead, unless
+/// [`Moving::disarm`] said the move never started.
 struct Moving<'a, T: Transport> {
     cam: &'a Camera<T>,
     control: Control,
@@ -335,6 +357,11 @@ impl<T: Transport> Moving<'_, T> {
             None => Ok(()),
         }
     }
+
+    /// Forget the stop: the camera refused the move, so it never started.
+    fn disarm(mut self) {
+        self.stop = None;
+    }
 }
 
 impl<T: Transport> Drop for Moving<'_, T> {
@@ -342,7 +369,8 @@ impl<T: Transport> Drop for Moving<'_, T> {
         if let Some(stop) = self.stop.take()
             && let Err(e) = self.cam.set(self.control, stop)
         {
-            // A panic here, while unwinding, would abort.
+            // eprintln! panics when stderr fails, and a panic in a drop
+            // during unwinding aborts.
             exit::complain(format_args!(
                 "camctl: stopping {}: {:#}",
                 self.control.key(),
