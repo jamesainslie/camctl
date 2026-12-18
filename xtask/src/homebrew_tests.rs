@@ -183,6 +183,17 @@ fn the_formula_installs_the_cli_from_the_public_release() {
 }
 
 #[test]
+fn the_formula_installs_shell_completions() {
+    let formula = formula(&v("0.1.1"), CLI_SHA);
+    for want in [
+        "generate_completions_from_executable(bin/\"camctl\", \"completions\", shells: [:bash, :zsh, :fish])",
+        "shell_output(\"#{bin}/camctl completions zsh\")",
+    ] {
+        assert!(formula.contains(want), "missing {want:?} in:\n{formula}");
+    }
+}
+
+#[test]
 fn downloads_need_no_token_now_the_repository_is_public() {
     for text in [cask(&v("0.1.1"), APP_SHA), formula(&v("0.1.1"), CLI_SHA)] {
         assert!(!text.contains("PrivateRepository"), "{text}");

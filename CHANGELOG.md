@@ -9,8 +9,69 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `camctl --json` prints JSON from `list`, `controls`, `formats`, `get`,
+  `set` (the value read back) and `point` (where the camera points, or
+  the aim it was sent), in shapes `camctl --help` documents. Commands
+  with nothing to print, such as `home`, `sleep`, `wake` and
+  `set --for`, refuse `--json` with a usage error instead of ignoring
+  it.
+- `camctl point` with no arguments prints where the camera points, in
+  degrees right and up, and its zoom.
+- `camctl set zoom --by 10` and `camctl point --by 5 0` change by an
+  amount, stopping at the ends of the camera's range.
+- `camctl set zoom-move 1,3 --for 500ms` moves for that long, up to an
+  hour, and then sends the stop itself. The stop also goes out when
+  Ctrl-C, `kill` or a closed terminal ends camctl at any point in the
+  move, or a write fails part way.
+- `-c` also picks a camera by part of its name, by `VID:PID` or by USB
+  location. A camera whose whole name is given wins over others whose
+  names contain it.
+- `camctl completions <shell>`, and the Homebrew formula installs bash,
+  zsh and fish completions.
+- `camctl dump-descriptor` writes the camera's raw USB configuration
+  descriptor, for test fixtures.
+- Press `?` in the preview, or choose **Keyboard Shortcuts** in the menu
+  bar menu, to see every key and gesture over the video. `?` or `Esc`
+  hides them again, and the bar under the video mentions `?`. While they
+  are shown, the other keys leave the camera alone, as clicks and
+  scrolls do, and a key held when they open stops moving it. VoiceOver
+  reads each row in words, such as "Left arrow: Pan left".
+- The pad's buttons have tooltips naming what they do and their key,
+  such as "Pan left (Left arrow)", and are labelled for VoiceOver.
+  Pressing an arrow or zoom button with VoiceOver moves the camera one
+  step that way.
+- When camera access is off, the preview has an **Open Privacy
+  Settings** button that opens the Camera pane of System Settings.
+- On a trackpad, scrolling sideways pans and pinching zooms. Sideways
+  scrolling follows the mirrored picture, and Shift makes it finer.
+- `cargo xtask hardware` checks camctl on a real Tiny 2 Lite: it runs
+  the CLI's hardware tests, then walks you through the app checks,
+  judging each from the app's log, the camera's position and the app's
+  wakeups where it can, and writes a Markdown report for the pull
+  request.
+
 ### Changed
 
+- `camctl set` refuses a value outside the camera's range and names the
+  range, and when the camera refuses a write it says which automatic
+  control holds it and how to release it, such as
+  `camctl set focus-auto off`, with the camera quoted for the shell. A
+  range the camera fails to answer for is an error, not skipped.
+- `camctl set zoom +10` is refused with a hint to use `--by`, instead of
+  setting 10.
+- `camctl wake` returns the camera to the pan, tilt and zoom camctl.app
+  saved for it, instead of to centre. A camera that cannot pan or tilt
+  still gets its zoom back.
+- `camctl` exits with distinct, documented codes: 2 for usage, 3 for no
+  matching camera, 4 for an unsupported control or a rejected value, 5
+  for a device or USB failure, and 130, 143 or 129 when Ctrl-C, SIGTERM
+  or a closed terminal stops a timed move. `camctl list` with no cameras
+  prints nothing and exits 0.
+- `--help` lists every control key and says which commands use the
+  camera's own pan sign (`get` and `set pan-tilt`) and which use right
+  and up (`point`).
 - The preview is mirrored, as a mirror or a video call shows you, so
   raising your right hand raises the hand on the right of the picture.
   Keys, the pad, drags and clicks follow the mirrored picture: pressing
@@ -18,6 +79,85 @@ anything else bumps the patch; see [docs/RELEASING.md](docs/RELEASING.md).
   brings what is on the right of the screen into view. A camera that
   cannot mirror its frames is shown as its lens sees it, with controls
   to match.
+- Opening the camera, and rebuilding a stream that stalled, no longer
+  holds up the window: the camera is set up off the main thread, and
+  its USB controls are opened and read on a thread of their own.
+- While the preview is hidden or paused, camctl no longer wakes every
+  two seconds to read the camera's position. It reads it only while
+  the preview streams.
+- When camctl gives up reaching the camera's controls, the bar under
+  the video says why and suggests Reconnect Camera, even if the
+  controls never opened.
+- `cargo xtask dist` refuses to start without a real signing identity,
+  and `scripts/bundle.sh release` no longer falls back to an ad-hoc
+  signature when the keychain has no Apple Development certificate. Only
+  debug builds fall back to ad hoc.
+- Listing the connected cameras no longer holds up the menu bar or the
+  preview: camctl lists them on a background thread when the preview
+  opens, when you pick a camera, and when cameras connect or
+  disconnect. The Camera menu shows the list from the last change, so
+  opening it never waits.
+
+### Fixed
+
+- The bar under the video fits a narrow window. Its hint pushed the
+  pose readout and the Sleep button out of a window at its narrowest,
+  and clipped the Sleep button even at the default width. The hint now
+  starts with `? for shortcuts` and is cut short instead, and the zoom
+  slider narrows when it must.
+- camctl.app points the camera back where it was after the camera is
+  plugged in again or wakes from its own sleep, rather than forgetting
+  the pose. A Tiny 2 Lite runs a sweep of its own then that ignores the
+  restored pose and ends at centre, and camctl read centre back and
+  saved it, so every later launch restored centre too. For 20 seconds
+  after it wakes, camctl now sends the pose again until the camera
+  reads back there, unless you move it.
+- A debug build of camctl.app no longer aborts when a camera is
+  unplugged. Checking the disconnected device's class tripped objc2's
+  message check, and the panic could not unwind through AppKit. A
+  notification handler that panics now drops its event instead.
+- After a pan, tilt or zoom the camera refused, the position readout
+  goes back to where the camera points at once, instead of up to two
+  seconds later.
+- The menu bar icon no longer shows the camera as live after camctl
+  gives up on a stream that sends no video.
+- Switching to another camera, or closing the preview, while a camera is
+  still opening cancels that open, so it no longer goes on to change the
+  camera's video format afterwards.
+- camctl changes one camera's format at a time, so two opens of the same
+  camera can no longer leave it streaming a format neither asked for, or
+  fail with a spurious format error. A camera stuck changing its format
+  holds up only itself, so switching to another camera still works.
+- Reconnect Camera, Sleep Camera and the Mac waking no longer act on
+  the closing preview when you quit during a camera switch, and
+  Reconnect Camera or choosing a camera while quitting no longer opens
+  a new preview.
+- While camctl rebuilds a stream that stalled, the menu bar icon no
+  longer shows the camera as live and the window no longer shows the
+  last frozen frame, and hiding the window or locking the screen
+  meanwhile pauses the preview as it should.
+- A camera that never finishes opening no longer leaves the preview
+  saying it is starting forever: after 10 seconds it says the camera did
+  not open and suggests Reconnect Camera. The Camera menu no longer
+  checks a camera that failed to open, and a camera change that came
+  while it was opening is looked at again.
+- After you allow camera access, the preview says the camera is
+  starting instead of still asking for access.
+- A pan, tilt or zoom the camera refused before its first frame no
+  longer saves the pose the camera reports while still in its own
+  sleep, so the next launch does not point it at the floor. A write
+  that timed out is no longer followed by a read that would time out
+  too and drop the controls sooner.
+- Switching cameras or closing the preview no longer cuts short a move
+  just sent, such as Home's pan and zoom.
+- Choosing Keyboard Shortcuts in the menu bar menu focuses the preview,
+  so `Esc` closes the overlay.
+- Choosing one camera and then another in quick succession always
+  shows the one chosen last, even when listing the cameras for the
+  first choice takes longer.
+- A camera plugged in while the preview is still picking which camera
+  to show is looked at again once it has picked, so the preview no
+  longer stays on the built-in camera when the camera you chose arrives.
 
 ## [0.1.3] - 2026-10-29
 

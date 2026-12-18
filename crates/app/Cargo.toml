@@ -20,11 +20,12 @@ gpui-kit = "=0.7.3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["block2"] }
 objc2-app-kit = { version = "0.3", features = ["block2"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
 block2 = "0.6"
 raw-window-handle = "0.6"
 futures = "0.3"
+thiserror.workspace = true
 libc = "0.2"
-anyhow = "1"
 
 [lints]
 workspace = true

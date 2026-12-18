@@ -7,8 +7,12 @@
 /// Pan and tilt in degrees, camera sign, and zoom in the camera's units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
+    /// Pan in degrees, in the camera's own sign (see
+    /// [`crate::motion::PanDirection`]).
     pub pan: f64,
+    /// Tilt in degrees, positive up.
     pub tilt: f64,
+    /// Zoom in the camera's own units (0..100 on the Tiny 2 Lite).
     pub zoom: f64,
 }
 

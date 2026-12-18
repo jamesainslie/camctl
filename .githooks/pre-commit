@@ -2,5 +2,8 @@
 # A fast format check before each commit, then the global pre-commit hook.
 # Installed by `cargo xtask install-hooks`.
 set -eu
-cargo fmt --all --check
+if ! cargo fmt --all --check; then
+  echo "pre-commit: formatting differs; run cargo fmt --all, then commit again" >&2
+  exit 1
+fi
 exec "$(dirname "$0")/run-global" pre-commit "$@"

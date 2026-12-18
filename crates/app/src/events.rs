@@ -14,10 +14,16 @@ use std::sync::OnceLock;
 
 const MAX_BYTES: u64 = 1_000_000;
 
+/// The folder the log lives in, `~/Library/Logs/camctl`, whether or not
+/// it exists yet. `None` when `HOME` is unset.
+pub fn log_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/camctl"))
+}
+
 fn path() -> Option<&'static PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/camctl");
+        let dir = log_dir()?;
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir.join("camctl.log"))
     })
@@ -90,7 +96,16 @@ pub fn record(message: &str) {
 mod tests {
     use camctl_uvc::{CameraError, Control, RequestCode, TransportError};
 
-    use super::describe;
+    use super::{describe, log_dir};
+
+    #[test]
+    fn the_log_lives_in_the_users_logs_folder() {
+        let home = std::env::var_os("HOME").unwrap();
+        assert_eq!(
+            log_dir(),
+            Some(std::path::PathBuf::from(home).join("Library/Logs/camctl"))
+        );
+    }
 
     #[test]
     fn the_log_shows_why_a_request_failed() {

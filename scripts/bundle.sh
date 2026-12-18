@@ -10,8 +10,12 @@
 #   CAMCTL_JOBS            cargo parallelism (default 3; unset on CI means
 #                          all cores)
 #   CAMCTL_BUNDLE_DIR      where to put camctl.app (default dist)
-#   CAMCTL_SIGN_IDENTITY   codesign identity (default "Apple Development")
-#                          "-"             ad-hoc (CI builds without secrets)
+#   CAMCTL_SIGN_IDENTITY   codesign identity (default "Apple Development";
+#                          a debug build without that certificate in the
+#                          keychain is signed ad hoc with a warning, and a
+#                          release build fails in codesign)
+#                          "-"             ad-hoc, without the warning (CI
+#                                          builds without secrets)
 #                          "Developer ID…" hardened runtime with the camera
 #                                          entitlement, for notarization
 set -euo pipefail
@@ -22,7 +26,23 @@ if [[ -n "${CI:-}" && -z "${CAMCTL_JOBS:-}" ]]; then
 else
   jobs_args=(-j "${CAMCTL_JOBS:-3}")
 fi
-identity="${CAMCTL_SIGN_IDENTITY:-Apple Development}"
+# The signing identity: CAMCTL_SIGN_IDENTITY, else an Apple Development
+# certificate. A debug build without one is signed ad hoc, so a fresh
+# clone builds. A release never falls back to ad hoc; it fails in codesign.
+adhoc_fallback=""
+if [[ -n "${CAMCTL_SIGN_IDENTITY:-}" ]]; then
+  identity="$CAMCTL_SIGN_IDENTITY"
+elif [[ "$profile" != debug ]]; then
+  identity="Apple Development"
+else
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if [[ "$identities" == *'"Apple Development'* ]]; then
+    identity="Apple Development"
+  else
+    identity="-"
+    adhoc_fallback=1
+  fi
+fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
@@ -79,6 +99,10 @@ case "$identity" in
     sign_args+=(--timestamp=none)
     ;;
 esac
+if [[ -n "$adhoc_fallback" ]]; then
+  echo "bundle.sh: warning: no Apple Development certificate in the keychain, so camctl.app is signed ad hoc." >&2
+  echo "bundle.sh: macOS asks for camera access again after every ad-hoc build. Set CAMCTL_SIGN_IDENTITY to a signing identity to keep the grant, or to - to sign ad hoc without this warning." >&2
+fi
 codesign "${sign_args[@]}" "$app"
 codesign --verify --strict "$app"
 echo "$app"

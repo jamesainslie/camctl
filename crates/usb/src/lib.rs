@@ -14,9 +14,14 @@
 //!
 //! macOS only: device matching relies on IOKit location IDs.
 
+#![warn(missing_docs)]
+
+use std::borrow::Cow;
 use std::time::Duration;
 
-use camctl_uvc::{Camera, Request, Topology, Transport, TransportError, parse_configuration};
+use camctl_uvc::{
+    Camera, Request, Topology, Transport, TransportError, UsbIdentity, parse_configuration,
+};
 use nusb::MaybeFuture;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
 
@@ -28,12 +33,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum UsbError {
+    /// The system would not list USB devices.
     #[error("USB enumeration failed")]
     List(#[source] nusb::Error),
+    /// The camera was listed but could not be opened, for example
+    /// because it was unplugged in between or the system refused access.
     #[error("could not open the camera")]
     Open(#[source] nusb::Error),
+    /// No UVC camera with this identity is connected.
+    #[error("{0} is not on the bus")]
+    NotFound(UsbIdentity),
+    /// The camera opened but its active configuration descriptor could
+    /// not be read, for example because it is unconfigured.
     #[error("could not read the active configuration")]
     Configuration(#[source] nusb::ActiveConfigurationError),
+    /// The configuration descriptor was read but is not a UVC camera's
+    /// that camctl can parse.
     #[error(transparent)]
     Parse(#[from] camctl_uvc::ParseError),
 }
@@ -41,12 +56,21 @@ pub enum UsbError {
 /// A UVC camera found on the bus, not yet opened.
 #[derive(Debug, Clone)]
 pub struct CameraInfo {
+    /// USB vendor ID (`idVendor`), such as `0x3564` for OBSBOT.
     pub vendor_id: u16,
+    /// USB product ID (`idProduct`), assigned by the vendor.
     pub product_id: u16,
     /// IOKit location ID: stable per port, distinguishes identical cameras.
     pub location_id: u32,
+    /// The manufacturer string descriptor, or `None` when the device
+    /// reports none.
     pub manufacturer: Option<String>,
+    /// The product string descriptor, or `None` when the device reports
+    /// none; see [`CameraInfo::name`] for a name that is always there.
     pub product: Option<String>,
+    /// The serial number string descriptor, or `None` when the device
+    /// reports none. Informational only: [`CameraInfo::identity`], not
+    /// the serial, is what tells cameras apart.
     pub serial: Option<String>,
     info: nusb::DeviceInfo,
 }
@@ -54,13 +78,33 @@ pub struct CameraInfo {
 impl CameraInfo {
     /// Product name, or "VID:PID" when the device has none.
     #[must_use]
-    pub fn name(&self) -> String {
-        self.product
-            .clone()
-            .unwrap_or_else(|| format!("{:04x}:{:04x}", self.vendor_id, self.product_id))
+    pub fn name(&self) -> Cow<'_, str> {
+        display_name(self.product.as_deref(), self.vendor_id, self.product_id)
     }
 
-    /// Open the camera and parse its configuration descriptor.
+    /// The camera's location and USB IDs.
+    #[must_use]
+    pub fn identity(&self) -> UsbIdentity {
+        UsbIdentity {
+            location: self.location_id,
+            vendor_id: self.vendor_id,
+            product_id: self.product_id,
+        }
+    }
+
+    /// The camera's active configuration descriptor as raw bytes, class
+    /// descriptors included: what [`parse_configuration`] reads. Opens the
+    /// device to read it. Blocking.
+    pub fn configuration_descriptor(&self) -> Result<Vec<u8>, UsbError> {
+        let device = self.info.open().wait().map_err(UsbError::Open)?;
+        let config = device
+            .active_configuration()
+            .map_err(UsbError::Configuration)?;
+        Ok(config.as_bytes().to_vec())
+    }
+
+    /// Open the camera and parse its configuration descriptor. Blocking;
+    /// call it off the UI thread.
     pub fn open(&self) -> Result<Camera<UsbTransport>, UsbError> {
         let device = self.info.open().wait().map_err(UsbError::Open)?;
         let topology = read_topology(&device)?;
@@ -74,6 +118,24 @@ impl CameraInfo {
     }
 }
 
+/// `product`, or "VID:PID" without one.
+fn display_name(product: Option<&str>, vendor_id: u16, product_id: u16) -> Cow<'_, str> {
+    product.map_or_else(
+        || Cow::Owned(format!("{vendor_id:04x}:{product_id:04x}")),
+        Cow::Borrowed,
+    )
+}
+
+/// Find the UVC camera at `identity` (its location, vendor ID and product
+/// ID must all match) and open it. Blocking.
+pub fn open_at(identity: UsbIdentity) -> Result<Camera<UsbTransport>, UsbError> {
+    list_cameras()?
+        .iter()
+        .find(|c| c.identity() == identity)
+        .ok_or(UsbError::NotFound(identity))?
+        .open()
+}
+
 fn read_topology(device: &nusb::Device) -> Result<Topology, UsbError> {
     let config = device
         .active_configuration()
@@ -82,7 +144,8 @@ fn read_topology(device: &nusb::Device) -> Result<Topology, UsbError> {
 }
 
 /// Every connected device with a UVC video control interface, in a
-/// stable order (by USB location).
+/// stable order (by USB location). Blocking: it asks IOKit for the device
+/// list, so call it off the UI thread.
 pub fn list_cameras() -> Result<Vec<CameraInfo>, UsbError> {
     let devices = nusb::list_devices().wait().map_err(UsbError::List)?;
     let mut cameras: Vec<CameraInfo> = devices
@@ -105,6 +168,11 @@ pub fn list_cameras() -> Result<Vec<CameraInfo>, UsbError> {
 }
 
 /// [`Transport`] over an opened `nusb` device.
+///
+/// Each transfer blocks the calling thread until the camera answers or
+/// 500 ms pass, which is reported as [`TransportError::Timeout`]. The
+/// device stays open, and exclusively so when macOS allows it (see the
+/// crate docs), until the transport is dropped.
 pub struct UsbTransport {
     device: nusb::Device,
     timeout: Duration,
@@ -183,6 +251,27 @@ mod tests {
             map_error(TransferError::Cancelled),
             TransportError::Timeout
         ));
+    }
+
+    #[test]
+    fn a_named_camera_lends_its_name() {
+        let name = display_name(Some("OBSBOT Tiny 2 Lite"), 0x3564, 0xfef9);
+        assert!(matches!(name, Cow::Borrowed("OBSBOT Tiny 2 Lite")));
+    }
+
+    #[test]
+    fn an_unnamed_camera_is_named_by_its_ids() {
+        assert_eq!(display_name(None, 0x046d, 0x085e), "046d:085e");
+    }
+
+    #[test]
+    fn a_camera_missing_from_the_bus_says_where_it_was_looked_for() {
+        let err = UsbError::NotFound(UsbIdentity {
+            location: 0x0012_2400,
+            vendor_id: 0x3564,
+            product_id: 0xfef9,
+        });
+        assert_eq!(err.to_string(), "3564:fef9 at 0x00122400 is not on the bus");
     }
 
     #[test]

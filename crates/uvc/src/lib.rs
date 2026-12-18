@@ -4,9 +4,14 @@
 //! descriptor into a [`Topology`], then drive controls through a
 //! [`Transport`] implementation with [`Camera`].
 
+#![warn(missing_docs)]
+
 mod camera;
 mod control;
 mod descriptor;
+mod identity;
+mod modes;
+mod text;
 mod transport;
 mod value;
 
@@ -16,5 +21,8 @@ pub use descriptor::{
     CameraTerminal, ControlBitmap, ExtensionUnit, Format, FormatKind, Frame, FrameIntervals,
     ParseError, ProcessingUnit, Topology, parse_configuration,
 };
+pub use identity::UsbIdentity;
+pub use modes::{AeMode, PowerLineFrequency};
+pub use text::{ParseValueError, ValueDisplay, accepted_forms};
 pub use transport::{Request, RequestCode, Transport, TransportError};
 pub use value::{ARC_SECONDS_PER_DEGREE, Value, ValueError};

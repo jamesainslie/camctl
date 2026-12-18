@@ -7,7 +7,7 @@ fn main() {
             "{} [{}] usb={:?} in_use_elsewhere={}",
             d.name,
             d.unique_id,
-            camctl_capture::usb_identity(&d.unique_id),
+            d.usb_identity(),
             d.in_use_by_another_app()
         );
         for c in d.candidates() {

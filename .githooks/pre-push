@@ -1,6 +1,16 @@
 #!/bin/sh
-# Every check CI runs, before each push, then the global pre-push hook.
-# Installed by `cargo xtask install-hooks`.
+# The fast checks the pushed commits need (cargo xtask pre-push: the
+# matching lint steps, and Clippy when Rust inputs changed), then the
+# global pre-push hook. CI runs every check. Installed by
+# `cargo xtask install-hooks`.
+#
+# git passes the ref updates on standard input, and both hooks read them.
 set -eu
-cargo xtask ci
-exec "$(dirname "$0")/run-global" pre-push "$@"
+updates="$(cat)"
+feed() {
+  if [ -n "${updates}" ]; then
+    printf '%s\n' "${updates}"
+  fi
+}
+feed | cargo xtask pre-push "$@"
+feed | "$(dirname "$0")/run-global" pre-push "$@"

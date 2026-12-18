@@ -1,22 +1,79 @@
 //! `camctl`: list, inspect and drive UVC camera controls from the shell.
 
+mod commands;
+mod duration;
+mod exit;
+mod explain;
+mod interrupt;
+mod saved;
+mod select;
 mod values;
 
-use anyhow::{Context, Result, bail};
-use camctl_core::motion::{Limits, sleep_aim};
-use camctl_uvc::{Camera, Control, ControlRange, FormatKind, Shape, Transport, Value};
-use clap::{Parser, Subcommand};
+use std::ffi::OsStr;
+use std::io::{self, IsTerminal as _, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Result;
+use camctl_core::identity::UsbIdentity;
+use camctl_core::quirks::quirks;
+use camctl_uvc::{Camera, Control, Transport};
+use clap::builder::{PossibleValue, TypedValueParser};
+use clap::{CommandFactory as _, Parser, Subcommand};
+use clap_complete::Shell;
+use serde_json::json;
+
+use crate::commands::SetRequest;
+use crate::interrupt::Interrupt;
+use crate::select::{Candidate, Selector};
+
+/// Shown after the long help (`camctl --help`).
+const AFTER_HELP: &str = "\
+Choosing a camera (-c, --camera):
+  0, 1, ...     by index, as `camctl list` numbers them
+  3564:fef9     by USB vendor and product ID, in hex
+  0x00122400    by USB location, as `camctl list` shows it
+  tiny          by part of the name, in any case
+  Without -c, camctl uses the first camera.
+
+Directions:
+  `point` takes and prints degrees right and up from centre, the same for
+  every camera. `get pan-tilt` and `set pan-tilt` use the camera's own
+  numbers, and some cameras (OBSBOT) turn left for a positive pan, so on
+  those the two disagree in the sign of the pan.
+
+JSON (--json):
+  list      [{\"index\", \"name\", \"vendor_id\", \"product_id\", \"location\"}]
+            IDs are 4 hex digits, location is 0x and 8 hex digits
+  controls  [{\"key\", \"name\", \"value\", \"min\", \"max\", \"step\", \"default\", \"error\"}]
+  get       {\"key\", \"name\", \"value\", \"min\", \"max\", \"step\", \"default\", \"error\"}
+            values are strings in the form `set` takes, null when unreported
+  formats   [{\"format\", \"width\", \"height\", \"fps\"}]
+  set       the `get` object for the value read back; \"error\" says why
+            a read-back failed. Not with --for
+  point     {\"right\", \"up\", \"zoom\"}, numbers or null: where the camera
+            points, or with RIGHT UP the aim sent
+  Other commands refuse --json.
+
+";
 
 #[derive(Parser)]
 #[command(
     name = "camctl",
     version,
-    about = "Control UVC cameras: zoom, pan, tilt, exposure and more"
+    about = "Control UVC cameras: zoom, pan, tilt, exposure and more",
+    after_long_help = format!("{AFTER_HELP}{}", exit::HELP),
 )]
 struct Cli {
-    /// Camera to use, by index from `camctl list` (default: the first).
-    #[arg(short, long, global = true, default_value_t = 0)]
-    camera: usize,
+    /// The camera: an index from `camctl list`, part of its name, its USB
+    /// VID:PID in hex (3564:fef9) or its USB location (0x00122400).
+    /// Default: the first.
+    #[arg(short, long, global = true, value_name = "CAMERA")]
+    camera: Option<Selector>,
+    /// Print JSON (list, controls, formats, get, set and point); see
+    /// --help for the shapes.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -25,43 +82,135 @@ struct Cli {
 enum Command {
     /// List connected UVC cameras.
     List,
+    #[command(flatten)]
+    Camera(CameraCommand),
+    /// Write the camera's raw USB configuration descriptor to stdout.
+    ///
+    /// For test fixtures: `camctl dump-descriptor > camera.bin`. camctl
+    /// will not write it to a terminal.
+    DumpDescriptor,
+    /// Print a shell completion script.
+    ///
+    /// For example `camctl completions zsh > _camctl`, or
+    /// `camctl completions fish > ~/.config/fish/completions/camctl.fish`.
+    Completions {
+        /// The shell.
+        shell: Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum CameraCommand {
     /// Show every supported control with its value and range.
     Controls,
     /// Show the streaming formats and frame rates.
     Formats,
-    /// Read one control.
-    Get { control: String },
-    /// Set one control, for example `set zoom 40` or `set pan-tilt -20,5`.
-    /// Relative moves (`*-move`) keep going until you send a zero direction,
-    /// for example `set pan-tilt-move 0,0,0,0`. Values are the camera's own:
-    /// some cameras (OBSBOT) turn left for a positive pan.
+    /// Read one control, printed in the form `set` takes.
+    ///
+    /// pan-tilt is in the camera's own numbers: an OBSBOT turns left for a
+    /// positive pan. `point` with no arguments prints right and up.
+    Get {
+        /// The control.
+        #[arg(value_parser = ControlParser)]
+        control: Control,
+    },
+    /// Set one control, or change it with --by.
+    ///
+    /// For example `set zoom 40`, `set zoom --by -5` or `set pan-tilt
+    /// -20,5`. A value outside the camera's range is refused, naming the
+    /// range. pan-tilt is in the camera's own numbers: an OBSBOT turns left
+    /// for a positive pan (`point` is always right and up).
+    ///
+    /// The *-move controls keep moving until sent a zero direction (for
+    /// example `set pan-tilt-move 0,0,0,0`), unless --for sends that stop
+    /// itself.
     Set {
-        control: String,
+        /// The control.
+        #[arg(value_parser = ControlParser)]
+        control: Control,
+        /// The value, in the form `get` prints; with --by, the change.
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// Change a numeric control by VALUE instead of setting it to
+        /// VALUE (`set zoom --by 10`, `set zoom --by -5`), stopping at the
+        /// ends of its range.
+        #[arg(long)]
+        by: bool,
+        /// For a *-move control: move for this long, then send the stop
+        /// (300ms, 2s). Without it the camera keeps moving.
+        #[arg(long = "for", value_name = "DURATION", value_parser = duration::parse)]
+        duration: Option<Duration>,
     },
-    /// Point the camera: degrees right and up from centre, whichever way the
-    /// camera's own pan axis runs.
+    /// Point the camera right and up, or print where it points.
+    ///
+    /// RIGHT and UP are degrees from centre, the same for every camera,
+    /// unlike pan-tilt, which uses the camera's own pan sign. With no
+    /// arguments, print where the camera points, as `right R up U zoom Z`.
+    /// An aim outside the camera's range is refused.
     Point {
+        /// Degrees right of centre (negative is left).
+        #[arg(allow_negative_numbers = true, requires = "up")]
+        right: Option<String>,
+        /// Degrees up from centre (negative is down).
         #[arg(allow_negative_numbers = true)]
-        pan: f64,
-        #[arg(allow_negative_numbers = true)]
-        tilt: f64,
+        up: Option<String>,
+        /// Turn by RIGHT and UP from where the camera points, stopping at
+        /// the ends of its range.
+        #[arg(long, requires = "right")]
+        by: bool,
     },
     /// Centre the camera and zoom all the way out.
     Home,
-    /// Put the camera to sleep: pan centred and the lens tilted down as far
-    /// as the camera obeys, facing the desk. Zoom is left alone. A Tiny 2
-    /// Lite then enters its own sleep, and stays there until an app opens
-    /// its video.
+    /// Put the camera to sleep, facing the desk.
+    ///
+    /// Pan centred and the lens tilted down as far as the camera obeys.
+    /// Zoom is left alone. A Tiny 2 Lite then enters its own sleep, and
+    /// stays there until an app opens its video.
     Sleep,
-    /// Wake the camera: pan and tilt back to centre, zoom left alone. A
-    /// Tiny 2 Lite in its own sleep ignores this. It wakes when an app opens
-    /// its video.
+    /// Wake the camera, back to where camctl.app last had it.
+    ///
+    /// Sends the pan, tilt and zoom camctl.app saved for this camera, or
+    /// centres it with zoom left alone when the app saved none. A Tiny 2
+    /// Lite in its own sleep ignores this. It wakes when an app opens its
+    /// video.
     Wake,
 }
 
-fn main() -> Result<()> {
+/// Reads a control key, and lists every key in `--help` and completions.
+#[derive(Debug, Clone, Copy)]
+struct ControlParser;
+
+impl TypedValueParser for ControlParser {
+    type Value = Control;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Control, clap::Error> {
+        let keys = clap::builder::PossibleValuesParser::new(possible_controls());
+        let key = keys.parse_ref(cmd, arg, value)?;
+        Control::from_key(&key)
+            .ok_or_else(|| clap::Error::new(clap::error::ErrorKind::InvalidValue).with_cmd(cmd))
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(possible_controls()))
+    }
+}
+
+fn possible_controls() -> impl Iterator<Item = PossibleValue> {
+    Control::ALL.into_iter().map(|c| {
+        let help = match c {
+            Control::PanTiltAbsolute => "Pan and tilt, degrees, the camera's own sign".to_owned(),
+            _ => c.to_string(),
+        };
+        PossibleValue::new(c.key()).help(help)
+    })
+}
+
+fn main() -> ExitCode {
     // Exit quietly when the reader goes away (`camctl controls | head`)
     // instead of panicking on a broken pipe.
     // SAFETY: restoring the default disposition of SIGPIPE at startup, before
@@ -69,220 +218,253 @@ fn main() -> Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // Usage errors exit 2 and --help exits 0, as `exit::HELP` says.
     let cli = Cli::parse();
-    if let Command::List = cli.command {
-        return list();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            exit::complain(format_args!("camctl: {e:#}"));
+            ExitCode::from(exit::exit_for(&e).code())
+        }
     }
-    let cameras = camctl_usb::list_cameras()?;
-    let info = cameras
-        .get(cli.camera)
-        .with_context(|| format!("no camera {} (found {})", cli.camera, cameras.len()))?;
-    let cam = info.open()?;
+}
+
+/// The commands that print JSON with `--json`, as its usage error names
+/// them.
+const JSON_COMMANDS: &str = "list, controls, formats, get, set and point";
+
+/// A usage error for `--json` on a command with nothing to print as JSON:
+/// `home`, `sleep`, `wake`, a timed move (`set --for`), `completions` and
+/// `dump-descriptor`. Checked before any camera is opened.
+fn check_json(cli: &Cli) -> Result<()> {
+    if !cli.json {
+        return Ok(());
+    }
+    let command = match &cli.command {
+        Command::List
+        | Command::Camera(
+            CameraCommand::Controls
+            | CameraCommand::Formats
+            | CameraCommand::Get { .. }
+            | CameraCommand::Set { duration: None, .. }
+            | CameraCommand::Point { .. },
+        ) => return Ok(()),
+        Command::Camera(CameraCommand::Set {
+            duration: Some(_), ..
+        }) => "set --for",
+        Command::Camera(CameraCommand::Home) => "home",
+        Command::Camera(CameraCommand::Sleep) => "sleep",
+        Command::Camera(CameraCommand::Wake) => "wake",
+        Command::Completions { .. } => "completions",
+        Command::DumpDescriptor => "dump-descriptor",
+    };
+    Err(exit::usage(format!(
+        "--json applies only to {JSON_COMMANDS}; {command} has no JSON output"
+    )))
+}
+
+fn run(cli: Cli) -> Result<()> {
+    check_json(&cli)?;
+    let mut stdout = io::stdout().lock();
     match cli.command {
-        Command::List => unreachable!("handled above"),
-        Command::Controls => {
-            controls(&cam);
+        Command::List => list(cli.json, &mut stdout),
+        Command::Completions { shell } => {
+            completions(shell, &mut stdout);
             Ok(())
         }
-        Command::Formats => {
-            formats(&cam);
+        Command::DumpDescriptor => {
+            refuse_terminal(stdout.is_terminal())?;
+            let info = pick(cli.camera.as_ref())?;
+            stdout.write_all(&info.configuration_descriptor()?)?;
+            stdout.flush()?;
             Ok(())
         }
-        Command::Get { control } => {
-            let c = control_named(&control)?;
-            println!("{}", values::format(c, &cam.get(c)?));
-            Ok(())
-        }
-        Command::Set { control, value } => {
-            let c = control_named(&control)?;
-            cam.set(c, values::parse(c, &value)?)?;
-            // The write succeeded; a read-back that fails (relative controls
-            // often cannot be read) is worth a note, not a failure.
-            match cam.get(c) {
-                Ok(v) => println!("{} = {}", c.key(), values::format(c, &v)),
-                Err(e) => eprintln!("{}: set (read-back unavailable: {e:#})", c.key()),
-            }
-            Ok(())
-        }
-        Command::Point { pan, tilt } => {
-            let sign = camctl_core::quirks::pan_sign(info.vendor_id);
-            cam.set(
-                Control::PanTiltAbsolute,
-                Value::pan_tilt_from_degrees(pan * sign, tilt)?,
-            )?;
-            Ok(())
-        }
-        Command::Home => {
-            let t = cam.topology();
-            let (aims, zooms) = (
-                t.supports(Control::PanTiltAbsolute),
-                t.supports(Control::ZoomAbsolute),
-            );
-            if !aims && !zooms {
-                bail!("this camera can neither aim nor zoom");
-            }
-            if aims {
-                cam.set(Control::PanTiltAbsolute, Value::PanTilt { pan: 0, tilt: 0 })?;
-            }
-            if zooms {
-                let r = cam.range(Control::ZoomAbsolute)?;
-                if let Some(wide) = r.min.or(r.default) {
-                    cam.set(Control::ZoomAbsolute, wide)?;
-                }
-            }
-            Ok(())
-        }
-        Command::Sleep => {
-            if !cam.topology().supports(Control::PanTiltAbsolute) {
-                bail!("this camera cannot aim, so it cannot point down to sleep");
-            }
-            let range = cam.range(Control::PanTiltAbsolute)?;
-            let (Some(lo), Some(hi)) = (
-                range.min.and_then(|v| v.pan_tilt_degrees()),
-                range.max.and_then(|v| v.pan_tilt_degrees()),
-            ) else {
-                bail!("the camera does not report how far it can pan and tilt");
-            };
-            let (Some(pan), Some(tilt)) = (
-                Limits::from_range(lo.0, hi.0),
-                Limits::from_range(lo.1, hi.1),
-            ) else {
-                bail!("the camera reports an unusable pan and tilt range");
-            };
-            let quirk = camctl_core::quirks::sleep_tilt(info.vendor_id, info.product_id);
-            let (pan, tilt) = sleep_aim(pan, tilt, quirk);
-            cam.set(
-                Control::PanTiltAbsolute,
-                Value::pan_tilt_from_degrees(pan, tilt)?,
-            )?;
-            Ok(())
-        }
-        Command::Wake => {
-            cam.set(Control::PanTiltAbsolute, Value::PanTilt { pan: 0, tilt: 0 })?;
-            Ok(())
+        Command::Camera(command) => {
+            let info = pick(cli.camera.as_ref())?;
+            let cam = info.open()?;
+            let selector = cli.camera.as_ref().map(ToString::to_string);
+            let saved =
+                || saved::read_defaults().and_then(|d| saved::pose_for(&d, info.identity()));
+            drive(
+                &cam,
+                info.identity(),
+                command,
+                &Options {
+                    json: cli.json,
+                    selector: selector.as_deref(),
+                },
+                &mut Io {
+                    out: &mut stdout,
+                    pause: &mut std::thread::sleep,
+                    catch: &mut || Ok(Box::new(Interrupt::catch()?)),
+                    saved: &saved,
+                },
+            )
         }
     }
 }
 
-fn control_named(key: &str) -> Result<Control> {
-    match Control::from_key(key) {
-        Some(c) => Ok(c),
-        None => bail!("unknown control {key}; run `camctl controls` for the list"),
+/// The global options a camera command sees.
+struct Options<'a> {
+    json: bool,
+    /// The `--camera` argument, to repeat in suggested commands.
+    selector: Option<&'a str>,
+}
+
+/// Where a camera command writes, and how it waits.
+struct Io<'a> {
+    out: &'a mut dyn Write,
+    /// The pause between a probe's retries.
+    pause: &'a mut dyn FnMut(Duration),
+    /// Start catching signals for a timed move.
+    catch: commands::Catch<'a>,
+    /// The pose camctl.app saved for this camera.
+    saved: &'a dyn Fn() -> Option<camctl_core::pose::Pose>,
+}
+
+/// Run one camera command.
+fn drive<T: Transport>(
+    cam: &Camera<T>,
+    identity: UsbIdentity,
+    command: CameraCommand,
+    options: &Options<'_>,
+    io: &mut Io<'_>,
+) -> Result<()> {
+    let quirks = quirks(identity.vendor_id, identity.product_id);
+    let json = options.json;
+    match command {
+        CameraCommand::Controls => commands::controls(cam, json, io.out),
+        CameraCommand::Formats => commands::formats(cam, json, io.out),
+        CameraCommand::Get { control } => commands::get(cam, control, json, io.out),
+        CameraCommand::Set {
+            control,
+            value,
+            by,
+            duration,
+        } => commands::set(
+            cam,
+            &SetRequest {
+                control,
+                value,
+                by,
+                duration,
+            },
+            json,
+            options.selector,
+            io.catch,
+            io.out,
+        ),
+        CameraCommand::Point { right, up, by } => match (right, up) {
+            (Some(right), Some(up)) => commands::point(
+                cam,
+                quirks,
+                (number(&right, by)?, number(&up, by)?),
+                by,
+                json,
+                io.pause,
+                io.out,
+            ),
+            _ => commands::aim(cam, quirks, json, io.pause, io.out),
+        },
+        CameraCommand::Home => commands::home(cam, io.pause),
+        CameraCommand::Sleep => commands::sleep(cam, quirks, io.pause),
+        CameraCommand::Wake => commands::wake(cam, (io.saved)()),
     }
 }
 
-fn list() -> Result<()> {
+/// A `point` argument: degrees, with a leading `+` only for `--by`.
+fn number(text: &str, by: bool) -> Result<f64> {
+    let trimmed = text.trim();
+    if !by && trimmed.starts_with('+') {
+        return Err(exit::usage(format!(
+            "point: {trimmed} is not an absolute aim; to turn by an amount, run `camctl point --by RIGHT UP`"
+        )));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(exit::usage(format!(
+            "point: {trimmed:?} is not a number of degrees"
+        ))),
+    }
+}
+
+/// The camera `--camera` picks.
+fn pick(selector: Option<&Selector>) -> Result<camctl_usb::CameraInfo> {
+    let mut cameras = camctl_usb::list_cameras()?;
+    let index = {
+        let names: Vec<_> = cameras.iter().map(camctl_usb::CameraInfo::name).collect();
+        let candidates = candidates(&cameras, &names);
+        select::select(selector, &candidates)?
+    };
+    Ok(cameras.swap_remove(index))
+}
+
+fn candidates<'a>(
+    cameras: &[camctl_usb::CameraInfo],
+    names: &'a [std::borrow::Cow<'_, str>],
+) -> Vec<Candidate<'a>> {
+    cameras
+        .iter()
+        .zip(names)
+        .map(|(c, name)| Candidate {
+            name,
+            identity: c.identity(),
+        })
+        .collect()
+}
+
+/// `list`: the connected cameras, or nothing (and a note on stderr) when
+/// there are none.
+fn list(json: bool, out: &mut dyn Write) -> Result<()> {
     let cameras = camctl_usb::list_cameras()?;
-    if cameras.is_empty() {
-        println!("no UVC cameras found");
+    let names: Vec<_> = cameras.iter().map(camctl_usb::CameraInfo::name).collect();
+    let candidates = candidates(&cameras, &names);
+    if candidates.is_empty() && !json {
+        eprintln!("no UVC cameras found");
     }
-    for (i, c) in cameras.iter().enumerate() {
-        println!(
-            "{i}: {} ({:04x}:{:04x}, location 0x{:08x})",
-            c.name(),
-            c.vendor_id,
-            c.product_id,
-            c.location_id
-        );
+    write_list(&candidates, json, out)
+}
+
+fn write_list(cameras: &[Candidate<'_>], json: bool, out: &mut dyn Write) -> Result<()> {
+    if json {
+        let rows: Vec<_> = cameras
+            .iter()
+            .enumerate()
+            .map(|(index, c)| {
+                let id = c.identity;
+                json!({
+                    "index": index,
+                    "name": c.name,
+                    "vendor_id": format!("{:04x}", id.vendor_id),
+                    "product_id": format!("{:04x}", id.product_id),
+                    "location": format!("{:#010x}", id.location),
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::Value::Array(rows))?;
+    } else {
+        for (i, c) in cameras.iter().enumerate() {
+            writeln!(out, "{}", select::describe(i, c))?;
+        }
     }
     Ok(())
 }
 
-fn controls<T: Transport>(cam: &Camera<T>) {
-    for c in cam.topology().supported_controls() {
-        let current = cam.get(c).map_or_else(
-            |e| format!("({:#})", anyhow::Error::from(e)),
-            |v| values::format(c, &v),
-        );
-        let range = cam
-            .range(c)
-            .map(|r| describe_range(c, &r))
-            .unwrap_or_default();
-        println!("{:<30} {current}{range}", c.key());
-    }
+/// `completions`: the shell's completion script.
+fn completions(shell: Shell, out: &mut dyn Write) {
+    clap_complete::generate(shell, &mut Cli::command(), "camctl", out);
 }
 
-/// "[min..max step s, default d]", leaving out what the device does not
-/// report and anything meaningless for the control's shape.
-fn describe_range(c: Control, r: &ControlRange) -> String {
-    if matches!(c.spec().shape, Shape::Bool) {
-        return r
-            .default
-            .map(|d| format!("  [default {}]", values::format(c, &d)))
-            .unwrap_or_default();
+/// `dump-descriptor` writes binary, which would garble a terminal.
+fn refuse_terminal(is_terminal: bool) -> Result<()> {
+    if is_terminal {
+        return Err(exit::usage(
+            "dump-descriptor writes binary; redirect it to a file, for example `camctl dump-descriptor > camera.bin`",
+        ));
     }
-    if c == Control::AeMode {
-        return r
-            .step
-            .map(|s| format!("  [modes {}]", values::format(c, &s)))
-            .unwrap_or_default();
-    }
-    let f = |v: Option<Value>| v.map(|v| values::format(c, &v));
-    let mut parts = Vec::new();
-    if let (Some(min), Some(max)) = (f(r.min), f(r.max)) {
-        parts.push(format!("{min}..{max}"));
-    }
-    if let Some(step) = f(r.step).filter(|_| matches!(r.step, Some(Value::Int(_)))) {
-        parts.push(format!("step {step}"));
-    }
-    if let Some(default) = f(r.default) {
-        parts.push(format!("default {default}"));
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("  [{}]", parts.join(", "))
-    }
-}
-
-fn formats<T: Transport>(cam: &Camera<T>) {
-    for f in &cam.topology().formats {
-        let name = match f.kind {
-            FormatKind::Mjpeg => "MJPEG".to_owned(),
-            FormatKind::Uncompressed(cc) | FormatKind::FrameBased(cc) => {
-                String::from_utf8_lossy(&cc).into_owned()
-            }
-        };
-        for fr in &f.frames {
-            let fps: Vec<String> = fr.fps().iter().map(|v| format!("{v}")).collect();
-            println!(
-                "{name:<6} {}x{} @ {} fps",
-                fr.width,
-                fr.height,
-                fps.join(", ")
-            );
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn negative_values_parse_as_values_not_flags() {
-        assert!(Cli::try_parse_from(["camctl", "set", "pan-tilt", "-20,5"]).is_ok());
-        assert!(Cli::try_parse_from(["camctl", "set", "brightness", "-5"]).is_ok());
-        assert!(Cli::try_parse_from(["camctl", "point", "-20", "-5"]).is_ok());
-    }
-
-    #[test]
-    fn the_command_line_definition_is_valid() {
-        use clap::CommandFactory as _;
-        Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn sleep_and_wake_are_commands() {
-        let cli = Cli::try_parse_from(["camctl", "sleep"]).unwrap();
-        assert!(matches!(cli.command, Command::Sleep));
-        let cli = Cli::try_parse_from(["camctl", "-c", "1", "wake"]).unwrap();
-        assert!(matches!(cli.command, Command::Wake));
-    }
-
-    #[test]
-    fn flags_still_work() {
-        let cli = Cli::try_parse_from(["camctl", "-c", "1", "controls"]).unwrap();
-        assert_eq!(cli.camera, 1);
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

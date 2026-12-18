@@ -13,7 +13,9 @@ on:
       - "scripts/bundle.sh"
       - "scripts/camctl.entitlements"
       - "scripts/verify-signed.sh"
+      - "xtask/src/dist.rs"
       - "xtask/src/main.rs"
+      - "xtask/src/proc.rs"
   workflow_dispatch:
 
 concurrency:

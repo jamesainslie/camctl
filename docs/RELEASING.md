@@ -34,9 +34,8 @@ flowchart LR
     branch[Release branch] --> prep[cargo xtask release]
     prep --> pr[PR: chore release vX.Y.Z]
     pr --> merge[Squash-merge to main]
-    merge --> tag[cargo xtask tag on main]
-    tag --> push[git push origin vX.Y.Z]
-    push --> workflow[release workflow]
+    merge --> tag[cargo xtask tag --push on main]
+    tag --> workflow[release workflow]
     workflow --> published[GitHub release with app, CLI, checksums]
     published --> tap[yaklabco/homebrew-tap cask and formula]
 ```
@@ -51,8 +50,12 @@ flowchart LR
    - updates `Cargo.lock`,
    - and commits `chore(release): vX.Y.Z`.
 3. Push the branch, open a PR, and let CI pass. Merge it.
-4. On `main`, pull, then run `cargo xtask tag` (an annotated `vX.Y.Z` tag
-   on HEAD) and push the tag: `git push origin vX.Y.Z`.
+4. On `main`, pull, then run `cargo xtask tag --push`. It fetches
+   `origin/main` and refuses unless the tree is clean, HEAD is exactly
+   `origin/main`, `CHANGELOG.md` has a section for the version in
+   `Cargo.toml`, and the tag does not exist yet. Then it makes an
+   annotated `vX.Y.Z` tag on HEAD and pushes it. Without `--push` it only
+   tags, and `git push origin vX.Y.Z` publishes.
 5. The `release` workflow builds from the tagged sources alone. It
    restores no Cargo build cache and no mise tool cache, so a cache
    poisoned by another run cannot reach a release. It:
@@ -116,6 +119,13 @@ entitlement in `scripts/camctl.entitlements` whenever the identity is a
 Developer ID one, and `cargo xtask dist` notarizes and staples the app
 before zipping it.
 
+`cargo xtask dist` checks the identity before it builds anything. It
+refuses an ad-hoc identity (`CAMCTL_SIGN_IDENTITY=-`), and refuses to
+start when `CAMCTL_SIGN_IDENTITY` is unset and the keychain holds no
+Apple Development certificate. It then passes the identity it chose to
+`scripts/bundle.sh release`, which never falls back to ad hoc itself.
+Only debug builds are signed ad hoc when no certificate is found.
+
 The `signing` workflow rehearses that path, build, sign, notarize and
 verify, and publishes nothing. It runs on pull requests that touch the
 signing scripts or workflows, and by hand with
@@ -149,4 +159,5 @@ scripts/verify-signed.sh dist/camctl.app
 
 `CAMCTL_NOTARY_PROFILE` takes precedence over `APPLE_ID`, so no password
 is ever in the environment. Day-to-day builds keep using the Apple
-Development identity, which `scripts/bundle.sh` picks by default.
+Development identity, which `scripts/bundle.sh` picks by default, or an
+ad-hoc signature for a debug build on a machine without one.

@@ -16,6 +16,9 @@ const FAILURES_FOR_RECONNECT: u32 = 3;
 /// What to do about the link after one result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    /// Keep the handle: the result was a success, a stall (the camera
+    /// answered, just not with a yes), a refusal that never reached the
+    /// device, or one of too few failures in a row to give up on it.
     Fine,
     /// The handle is dead: drop it and open the camera again.
     Reconnect,
