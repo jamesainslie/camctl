@@ -29,6 +29,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use crate::cameras::Camera;
 use crate::events;
 
 /// What the user asked for from the menu bar.
@@ -49,9 +50,13 @@ struct Ivars {
     tx: UnboundedSender<StatusEvent>,
     item: OnceCell<Retained<NSStatusItem>>,
     menu: OnceCell<Retained<NSMenu>>,
-    /// The Camera submenu, filled afresh each time the menu opens so it
-    /// lists the cameras connected right then.
+    /// The Camera submenu, filled afresh each time the menu opens from
+    /// `connected`.
     cameras: OnceCell<Retained<NSMenu>>,
+    /// The cameras connected, as last listed. The app lists them off the
+    /// main thread whenever they change, so opening the menu never waits
+    /// on AVFoundation.
+    connected: RefCell<Vec<Camera>>,
     /// Unique IDs of the cameras in the submenu, indexed by item tag.
     camera_ids: RefCell<Vec<String>>,
     /// The camera the preview shows, checked in the submenu.
@@ -148,6 +153,7 @@ impl StatusTarget {
             item: OnceCell::new(),
             menu: OnceCell::new(),
             cameras: OnceCell::new(),
+            connected: RefCell::new(Vec::new()),
             camera_ids: RefCell::new(Vec::new()),
             current: RefCell::new(None),
             login: OnceCell::new(),
@@ -206,7 +212,7 @@ impl StatusTarget {
         };
         let mtm = self.mtm();
         menu.removeAllItems();
-        let devices = camctl_capture::devices();
+        let devices = self.ivars().connected.borrow().clone();
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         let current = self.ivars().current.borrow().clone();
         for (tag, (device, title)) in devices.iter().zip(camera_titles(&names)).enumerate() {
@@ -446,6 +452,11 @@ impl StatusItem {
     /// otherwise.
     pub fn set_preview_shown(&self, shown: bool) {
         self.preview.setTitle(preview_title(shown));
+    }
+
+    /// The cameras connected now, for the Camera submenu.
+    pub fn set_cameras(&self, cameras: Vec<Camera>) {
+        *self.target.ivars().connected.borrow_mut() = cameras;
     }
 
     /// The camera the preview shows, by unique ID, to check in the menu.

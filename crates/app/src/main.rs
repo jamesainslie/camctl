@@ -2,6 +2,7 @@
 
 mod assets;
 mod away;
+mod cameras;
 mod devices;
 mod events;
 mod instance;
@@ -21,11 +22,12 @@ use futures::StreamExt;
 use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Subscription,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Subscription, Task,
     WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use objc2::MainThreadMarker;
 
+use crate::cameras::{Camera, Listings};
 use crate::devices::{DeviceFollower, Tick};
 use crate::lifecycle::Phase;
 use crate::preview::{Preview, PreviewEvent, Sleep};
@@ -68,6 +70,8 @@ struct Shell {
     /// ID, so a camera asleep when it went away (or was switched from)
     /// is still asleep when it is shown again.
     sleeps: HashMap<String, Sleep>,
+    /// Orders camera listings, so the menu never goes back to an older one.
+    listings: Listings,
     _away: away::AwayWatch,
     _system: system::SystemWatch,
 }
@@ -176,13 +180,40 @@ fn adopt_preview(handle: AnyWindowHandle, preview: Entity<Preview>, cx: &mut App
     shell.live_events = Some(live);
 }
 
-/// Preview and control another camera, and remember the choice.
-fn choose_camera(unique_id: &str, cx: &mut App) {
+/// List the connected cameras off the main thread. The menu's list is
+/// brought up to date with what each listing finds, unless a newer one
+/// has already finished.
+fn list_cameras(cx: &mut App) -> Task<Vec<Camera>> {
+    let listing = cx.global_mut::<Shell>().listings.start();
+    let cameras = cameras::list(cx.background_executor());
+    cx.spawn(async move |cx| {
+        let cameras = cameras.await;
+        cx.update(|cx| {
+            let shell = cx.global_mut::<Shell>();
+            if shell.listings.finish(listing) {
+                shell.status.set_cameras(cameras.clone());
+            }
+        });
+        cameras
+    })
+}
+
+/// Preview and control another camera, and remember the choice, once
+/// the cameras connected now are known.
+fn choose_camera(unique_id: String, cx: &mut App) {
+    let cameras = list_cameras(cx);
+    cx.spawn(async move |cx| {
+        let cameras = cameras.await;
+        cx.update(|cx| switch_to_camera(&unique_id, &cameras, cx));
+    })
+    .detach();
+}
+
+/// Preview and control the camera with `unique_id`, one of `cameras` (the
+/// ones connected now), and remember the choice.
+fn switch_to_camera(unique_id: &str, cameras: &[Camera], cx: &mut App) {
     // The menu was filled when it opened; the camera may have gone since.
-    if !camctl_capture::devices()
-        .iter()
-        .any(|d| d.unique_id == unique_id)
-    {
+    if !cameras.iter().any(|c| c.unique_id == unique_id) {
         events::record(&format!("camera [{unique_id}] went away before the switch"));
         return;
     }
@@ -228,7 +259,11 @@ fn reopen_preview(handle: AnyWindowHandle, preview: Entity<Preview>, show: bool,
             futures::future::Either::Left(_) => None,
             futures::future::Either::Right(((), stopped)) => Some(stopped),
         };
-        cx.update(|cx| replace_preview(handle, preview.clone(), late.is_none(), show, cx));
+        // Still switching meanwhile, so nothing else opens a camera.
+        let cameras = cx.update(list_cameras).await;
+        cx.update(|cx| {
+            replace_preview(handle, preview.clone(), late.is_none(), show, &cameras, cx);
+        });
         // Release a camera that was slow to stop once it has stopped.
         if let Some(stopped) = late
             && stopped.await.is_ok()
@@ -244,24 +279,25 @@ fn reopen_preview(handle: AnyWindowHandle, preview: Entity<Preview>, show: bool,
     .detach();
 }
 
-/// The camera a fresh preview would open now.
-fn camera_to_show() -> Option<String> {
-    let devices = camctl_capture::devices();
-    let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
+/// The camera a fresh preview would open, of `cameras`.
+fn camera_to_show(cameras: &[Camera]) -> Option<String> {
+    let ids: Vec<&str> = cameras.iter().map(|c| c.unique_id.as_str()).collect();
     camctl_core::selection::pick_camera(&ids, prefs::camera().as_deref())
         .and_then(|i| ids.get(i).map(|id| (*id).to_owned()))
 }
 
 /// Swap a fresh preview into the preview window. It streams only if the
-/// window can be seen; `show` brings the window forward first.
+/// window can be seen; `show` brings the window forward first. `cameras`
+/// are the ones connected now.
 fn replace_preview(
     handle: AnyWindowHandle,
     old: Entity<Preview>,
     stopped: bool,
     show: bool,
+    cameras: &[Camera],
     cx: &mut App,
 ) {
-    let next = camera_to_show();
+    let next = camera_to_show(cameras);
     let shell = cx.global_mut::<Shell>();
     shell.phase.end_switch();
     if !stopped {
@@ -319,10 +355,25 @@ fn wait_for_devices(until: Instant, cx: &mut App) {
     .detach();
 }
 
-/// Reopen the preview if the cameras connected now call for it: the one
-/// it shows went away or came back, or the camera it should show (the
-/// chosen one, or a USB camera over the built-in) arrived.
+/// List the cameras off the main thread, then follow them.
 fn follow_devices(cx: &mut App) {
+    let cameras = list_cameras(cx);
+    cx.spawn(async move |cx| {
+        let cameras = cameras.await;
+        cx.update(|cx| follow_cameras(&cameras, cx));
+    })
+    .detach();
+}
+
+/// Reopen the preview if `cameras`, the ones connected now, call for it:
+/// the one it shows went away or came back, or the camera it should show
+/// (the chosen one, or a USB camera over the built-in) arrived.
+fn follow_cameras(cameras: &[Camera], cx: &mut App) {
+    // The cameras changed again while they were being listed: the timer
+    // now running follows them once they settle, with a fresh list.
+    if cx.global::<Shell>().devices.is_waiting() {
+        return;
+    }
     match cx.global::<Shell>().phase {
         Phase::Quitting => return,
         Phase::Switching => {
@@ -337,9 +388,12 @@ fn follow_devices(cx: &mut App) {
     let Some((handle, preview)) = cx.global::<Shell>().preview.clone() else {
         return;
     };
-    let devices = camctl_capture::devices();
-    let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
+    let ids: Vec<&str> = cameras.iter().map(|c| c.unique_id.as_str()).collect();
     let shown = preview.read(cx);
+    // Still picking its camera, from a list as fresh as this one.
+    if shown.is_picking() {
+        return;
+    }
     let target = shown.target_id().map(str::to_owned);
     let showing = Showing {
         target: target.as_deref(),
@@ -373,6 +427,8 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
             if let Some(id) = id {
                 cx.global_mut::<Shell>().devices.connected(id);
             }
+            // The menu lists the cameras as they are now, not once settled.
+            list_cameras(cx).detach();
             devices_changed(DEVICES_SETTLE, cx);
         }
         SystemEvent::CameraDisconnected(id) => {
@@ -387,6 +443,7 @@ fn handle_system(event: SystemEvent, cx: &mut App) {
             } else {
                 DEVICES_SETTLE
             };
+            list_cameras(cx).detach();
             devices_changed(settle, cx);
         }
         SystemEvent::Woke => {
@@ -451,7 +508,7 @@ fn handle_status(event: StatusEvent, cx: &mut App) {
                 show_preview(cx);
             }
         }
-        StatusEvent::ChooseCamera(unique_id) => choose_camera(&unique_id, cx),
+        StatusEvent::ChooseCamera(unique_id) => choose_camera(unique_id, cx),
         StatusEvent::Reconnect => {
             // Mid-switch or quitting, the preview is closing already.
             if cx.global::<Shell>().phase.is_busy() {
@@ -554,9 +611,12 @@ fn main() {
                 stuck: Vec::new(),
                 devices: DeviceFollower::default(),
                 sleeps: HashMap::new(),
+                listings: Listings::default(),
                 _away: away,
                 _system: system,
             });
+            // The menu needs the cameras before it first opens.
+            list_cameras(cx).detach();
             show_preview(cx);
 
             cx.spawn(async move |cx| {

@@ -52,14 +52,16 @@ use self::view::ZoomSlider;
 const SYNC_EVERY: Duration = Duration::from_secs(2);
 
 /// For the menu bar: frames started or stopped flowing, the camera went
-/// to sleep or woke, or the preview opened a camera (by unique ID).
+/// to sleep or woke, or the preview picked or opened a camera (by unique
+/// ID).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewEvent {
     /// Frames started (`true`) or stopped (`false`) flowing.
     Live(bool),
     /// The camera fell asleep (`true`) or woke (`false`).
     Asleep(bool),
-    /// The preview opened the camera with this unique ID.
+    /// The preview picked the camera with this unique ID to show, and
+    /// again once it opened.
     Camera(SharedString),
 }
 
@@ -321,9 +323,16 @@ impl Preview {
     }
 
     /// The unique ID of the camera this preview was opened for, whether
-    /// or not it works: `None` only when there was no camera to open.
+    /// or not it works: `None` only while it is still picking one (see
+    /// [`Preview::is_picking`]) or when there was no camera to open.
     pub fn target_id(&self) -> Option<&str> {
-        self.stream.device.as_ref().map(|d| d.unique_id.as_str())
+        self.stream.camera.as_ref().map(|c| c.unique_id.as_str())
+    }
+
+    /// Whether the preview is still listing the connected cameras to pick
+    /// the one to show. It has no target until it has picked.
+    pub fn is_picking(&self) -> bool {
+        self.stream.picking.is_some()
     }
 
     /// Whether the camera is asleep, to carry over into a preview that

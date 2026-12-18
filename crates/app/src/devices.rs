@@ -61,6 +61,12 @@ impl DeviceFollower {
         }
     }
 
+    /// Whether a settle timer is running: the cameras changed since the
+    /// last follow began, so a listing taken for that follow may be stale.
+    pub fn is_waiting(&self) -> bool {
+        self.settle_until.is_some()
+    }
+
     /// The camera with this unique ID connected.
     pub fn connected(&mut self, unique_id: String) {
         self.connected.insert(unique_id);
@@ -146,6 +152,22 @@ mod tests {
             follower.on_event(t0 + secs(5), SHORT),
             Some(t0 + secs(5) + SHORT)
         );
+    }
+
+    #[test]
+    fn an_event_while_following_leaves_a_wait_for_the_next_follow() {
+        let t0 = Instant::now();
+        let mut follower = DeviceFollower::default();
+        assert!(!follower.is_waiting());
+        follower.on_event(t0, SHORT);
+        assert!(follower.is_waiting());
+        assert_eq!(follower.on_timer(t0 + SHORT), Tick::Follow);
+        assert!(!follower.is_waiting(), "following now");
+        // The cameras change again while they are being listed: that
+        // listing is stale, and the follow it was for is left to the
+        // timer now running.
+        assert!(follower.on_event(t0 + SHORT, SHORT).is_some());
+        assert!(follower.is_waiting());
     }
 
     #[test]

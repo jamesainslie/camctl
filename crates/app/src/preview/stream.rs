@@ -3,16 +3,18 @@
 //! rebuilding one that is stuck.
 //!
 //! AVFoundation's device setup can take a while (and, with a misbehaving
-//! camera, hang), so sessions open on their own capture queue through
-//! [`Session::open`] and arrive back on the main thread. A session's
-//! `Drop` waits for its capture queue, so one is only ever dropped here
-//! once that queue is known to be idle: after `when_idle` fired, or just
-//! after it opened.
+//! camera, hang), so the cameras are listed on a background thread, and
+//! sessions open on their own capture queue through
+//! [`Session::open_unique_id`] and arrive back on the main thread. A
+//! session's `Drop` waits for its capture queue, so one is only ever
+//! dropped here once that queue is known to be idle: after `when_idle`
+//! fired, or just after it opened.
 
 use std::time::Duration;
 
 use camctl_capture::policy::Want;
-use camctl_capture::{CaptureError, Device, Frame, Opened, Session};
+use camctl_capture::{CaptureError, Frame, Opened, Session};
+use camctl_core::identity::UsbIdentity;
 use dispatch2::MainThreadBound;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
@@ -21,6 +23,7 @@ use gpui_kit::{Context, Task};
 use objc2::MainThreadMarker;
 
 use super::{Preview, PreviewEvent, Status, trace};
+use crate::cameras::Camera;
 
 /// A stream that delivers no frame for this long, at its start or later,
 /// is restarted.
@@ -113,11 +116,13 @@ impl Watch {
     }
 }
 
-/// Which camera to open a session for.
+/// Which camera to open a session for, by unique ID. Either way it is
+/// looked up afresh on the capture queue, so the device never has to
+/// cross from the thread that listed it.
 enum Source {
     /// The camera just picked: the first open.
-    Device(Device),
-    /// The same camera again, looked up afresh (it may have reconnected).
+    Picked(String),
+    /// The same camera again (it may have reconnected).
     Again(String),
 }
 
@@ -125,8 +130,10 @@ enum Source {
 pub(super) struct Stream {
     pub(super) phase: StreamPhase,
     pub(super) session: Option<Session>,
-    /// The capture device, kept so a stuck session can be rebuilt.
-    pub(super) device: Option<Device>,
+    /// The camera picked, kept so a stuck session can be rebuilt.
+    pub(super) camera: Option<Camera>,
+    /// Lists the connected cameras off the UI thread, to pick one from.
+    pub(super) picking: Option<Task<()>>,
     /// The camera to open, by unique ID, when it is connected.
     preferred: Option<String>,
     /// The frame on screen.
@@ -155,7 +162,8 @@ impl Stream {
         Stream {
             phase: StreamPhase::Stopped,
             session: None,
-            device: None,
+            camera: None,
+            picking: None,
             preferred,
             frame: None,
             mirrored: false,
@@ -232,6 +240,8 @@ impl Stream {
                 }
         );
         self.phase = StreamPhase::Closing { awaiting_open };
+        // A camera still being picked is never opened.
+        self.picking = None;
         self.watchdog = None;
         self.frame = None;
         if let Some(session) = &self.session {
@@ -248,25 +258,45 @@ impl Stream {
 }
 
 impl Preview {
-    /// Pick the camera to show and open a session for it.
+    /// List the connected cameras off the UI thread, then pick the one
+    /// to show and open a session for it.
     pub(super) fn open_camera(&mut self, cx: &mut Context<Self>) {
         if self.stream.is_closing() {
             return;
         }
         trace("open_camera");
-        let devices = camctl_capture::devices();
-        let ids: Vec<&str> = devices.iter().map(|d| d.unique_id.as_str()).collect();
-        let Some(device) =
+        let cameras = crate::cameras::list(cx.background_executor());
+        self.stream.picking = Some(cx.spawn(async move |this, cx| {
+            let cameras = cameras.await;
+            let _ = this.update(cx, |this, cx| this.pick_camera(&cameras, cx));
+        }));
+    }
+
+    /// Pick the camera to show of `cameras`, the ones connected now, and
+    /// open a session for it.
+    fn pick_camera(&mut self, cameras: &[Camera], cx: &mut Context<Self>) {
+        // A task may drop its own handle; it finishes this step.
+        self.stream.picking = None;
+        // Shut down meanwhile: nothing may open the camera now.
+        if self.stream.is_closing() {
+            return;
+        }
+        let ids: Vec<&str> = cameras.iter().map(|c| c.unique_id.as_str()).collect();
+        let Some(camera) =
             camctl_core::selection::pick_camera(&ids, self.stream.preferred.as_deref())
-                .and_then(|i| devices.get(i))
+                .and_then(|i| cameras.get(i))
         else {
             self.set_status(Status::NoCamera, cx);
+            cx.notify();
             return;
         };
-        self.device_name = device.name.clone().into();
-        trace(&format!("camera {} [{}]", device.name, device.unique_id));
-        self.stream.device = Some(device.clone());
-        self.open_session(Source::Device(device.clone()), cx);
+        self.device_name = camera.name.clone().into();
+        trace(&format!("camera {} [{}]", camera.name, camera.unique_id));
+        self.stream.camera = Some(camera.clone());
+        // The menu checks the camera from here on, as it did while the
+        // camera was picked as the preview opened.
+        cx.emit(PreviewEvent::Camera(camera.unique_id.clone().into()));
+        self.open_session(Source::Picked(camera.unique_id.clone()), cx);
         cx.notify();
     }
 
@@ -274,26 +304,24 @@ impl Preview {
     /// Replacing the task drops a session that arrives for it late, on
     /// this thread, which is safe: its queue has just gone idle.
     fn open_session(&mut self, source: Source, cx: &mut Context<Self>) {
-        let first = matches!(source, Source::Device(_));
+        let first = matches!(source, Source::Picked(_));
         let wake = self.stream.wake.clone();
         let wake = move || {
             let _ = wake.unbounded_send(());
         };
         let (tx, rx) = oneshot::channel::<MainThreadBound<Result<Opened, CaptureError>>>();
         let done = move |opened: Result<Opened, CaptureError>| {
-            // `Session::open` calls this on the main thread, which the
-            // session must stay on; the binding lets it travel through
-            // the channel without leaving.
+            // `Session::open_unique_id` calls this on the main thread,
+            // which the session must stay on; the binding lets it travel
+            // through the channel without leaving.
             if let Some(mtm) = MainThreadMarker::new() {
                 let _ = tx.send(MainThreadBound::new(opened, mtm));
             } else {
                 trace("a capture session arrived off the main thread; dropped");
             }
         };
-        match source {
-            Source::Device(device) => Session::open(device, WANT, wake, done),
-            Source::Again(unique_id) => Session::open_unique_id(unique_id, WANT, wake, done),
-        }
+        let (Source::Picked(unique_id) | Source::Again(unique_id)) = source;
+        Session::open_unique_id(unique_id, WANT, wake, done);
         self.stream.phase = StreamPhase::Opening;
         self.stream.opening = Some(cx.spawn(async move |this, cx| {
             let Ok(opened) = rx.await else {
@@ -346,7 +374,7 @@ impl Preview {
                 if !session.is_mirrored() {
                     trace("this camera cannot mirror; showing the lens's view");
                 }
-                self.stream.device = Some(session.device().clone());
+                self.stream.camera = Some(Camera::from(session.device()));
                 self.stream.session = Some(session);
                 self.set_status(Status::Starting, cx);
                 // Start only if the window is up and the user is here.
@@ -373,11 +401,11 @@ impl Preview {
     /// The camera picked first is showing: tell the menu bar, and take
     /// over its controls if it is a USB camera.
     fn camera_opened(&mut self, cx: &mut Context<Self>) {
-        let Some(device) = &self.stream.device else {
+        let Some(camera) = &self.stream.camera else {
             return;
         };
-        let unique_id = device.unique_id.clone();
-        let identity = device.usb_identity();
+        let unique_id = camera.unique_id.clone();
+        let identity = UsbIdentity::from_unique_id(&unique_id);
         cx.emit(PreviewEvent::Camera(unique_id.clone().into()));
         self.link.identity = identity;
         if identity.is_some() {
