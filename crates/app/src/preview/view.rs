@@ -1,25 +1,38 @@
 //! What the preview draws: the video (or why there is none), the pad that
-//! appears over it, the zoom slider, and the bar with the camera's pose
-//! and what the controls are doing.
+//! appears over it, the keyboard shortcuts `?` shows, the zoom slider, and
+//! the bar with the camera's pose and what the controls are doing.
 
-use camctl_core::motion::{Rig, Stick};
+use camctl_core::motion::Rig;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Div, Entity, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Div, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Subscription, Window, canvas, div, hsla, px, surface,
 };
 
+use super::input::{GESTURES, KeyAction, MoveKey, SHORTCUTS, tip};
 use super::link::{LinkStatus, hint};
 use super::{Preview, Status};
 
 /// Cell size of the on-video pad.
 const PAD_CELL: f32 = 30.0;
+
+/// System Settings, Privacy & Security, Camera.
+const CAMERA_PRIVACY: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera";
+
+/// A button for what to show with `status`, if any: its label and the URL
+/// it opens. Denied camera access offers the camera privacy settings,
+/// where the user can turn it back on.
+fn settings_link(status: &Status) -> Option<(&'static str, &'static str)> {
+    matches!(status, Status::Denied).then_some(("Open Privacy Settings", CAMERA_PRIVACY))
+}
 
 /// Whole degrees, without a "-0".
 pub(super) fn degrees(v: f64) -> String {
@@ -41,6 +54,8 @@ struct Colors {
     muted: Hsla,
     border: Hsla,
     background: Hsla,
+    /// Behind keycaps.
+    secondary: Hsla,
 }
 
 impl Colors {
@@ -51,6 +66,7 @@ impl Colors {
             muted: theme.muted_foreground,
             border: theme.border,
             background: theme.background,
+            secondary: theme.secondary,
         }
     }
 }
@@ -130,15 +146,16 @@ impl Preview {
         })
     }
 
-    /// A round pad button that moves while held. The release is caught at
-    /// window level by `on_release`.
+    /// A round pad button that moves as `key` does while held. The release
+    /// is caught at window level by `on_release`.
     fn hold_button(
         id: &'static str,
         icon: IconName,
-        stick: Stick,
+        key: MoveKey,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        pad_button(id, icon).on_mouse_down(
+        let stick = key.stick();
+        pad_button(id, icon, tip(KeyAction::Move(key))).on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
                 this.press_button(stick, window, cx);
@@ -172,7 +189,6 @@ impl Preview {
     }
 
     fn pad(&self, cx: &mut Context<Self>) -> Div {
-        let s = |right: f64, up: f64, zoom_in: f64| Stick { right, up, zoom_in };
         let gap = || div().size(px(PAD_CELL));
         h_flex()
             .gap_3()
@@ -188,7 +204,7 @@ impl Preview {
                                 .child(Self::hold_button(
                                     "up",
                                     IconName::ChevronUp,
-                                    s(0.0, 1.0, 0.0),
+                                    MoveKey::Up,
                                     cx,
                                 ))
                                 .child(gap()),
@@ -199,11 +215,11 @@ impl Preview {
                                 .child(Self::hold_button(
                                     "left",
                                     IconName::ChevronLeft,
-                                    s(-1.0, 0.0, 0.0),
+                                    MoveKey::Left,
                                     cx,
                                 ))
                                 .child(
-                                    pad_button("home", IconName::LocateFixed)
+                                    pad_button("home", IconName::LocateFixed, tip(KeyAction::Home))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
@@ -214,7 +230,7 @@ impl Preview {
                                 .child(Self::hold_button(
                                     "right",
                                     IconName::ChevronRight,
-                                    s(1.0, 0.0, 0.0),
+                                    MoveKey::Right,
                                     cx,
                                 )),
                         )
@@ -225,7 +241,7 @@ impl Preview {
                                 .child(Self::hold_button(
                                     "down",
                                     IconName::ChevronDown,
-                                    s(0.0, -1.0, 0.0),
+                                    MoveKey::Down,
                                     cx,
                                 ))
                                 .child(gap()),
@@ -239,17 +255,115 @@ impl Preview {
                         .child(Self::hold_button(
                             "zoom-in",
                             IconName::Plus,
-                            s(0.0, 0.0, 1.0),
+                            MoveKey::ZoomIn,
                             cx,
                         ))
                         .child(Self::hold_button(
                             "zoom-out",
                             IconName::Minus,
-                            s(0.0, 0.0, -1.0),
+                            MoveKey::ZoomOut,
                             cx,
                         )),
                 )
             })
+    }
+
+    /// The keyboard shortcuts, over the video. A click outside the panel
+    /// hides them, and nothing under them is aimed or zoomed.
+    fn shortcuts(colors: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+        let cap = |text: &'static str| {
+            div()
+                .min_w(px(22.))
+                .h(px(20.))
+                .px_1p5()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.secondary)
+                .text_xs()
+                .child(text)
+        };
+        let row = |keys: Div, does: &'static str| {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(keys.w(px(120.)).flex_shrink_0())
+                .child(does)
+        };
+        let keys = SHORTCUTS.iter().map(|shortcut| {
+            row(
+                h_flex()
+                    .gap_1()
+                    .children(shortcut.caps.iter().map(|c| cap(c))),
+                shortcut.does,
+            )
+        });
+        let gestures = GESTURES
+            .iter()
+            .map(|&(what, does)| row(div().text_color(colors.muted).child(what), does));
+        div()
+            .id("shortcuts")
+            .absolute()
+            .inset_0()
+            .p_3()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.6))
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.hide_shortcuts(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_pinch(|_, _, cx| cx.stop_propagation())
+            .child(
+                v_flex()
+                    .id("shortcuts-panel")
+                    .role(Role::Dialog)
+                    .aria_label("Keyboard Shortcuts")
+                    .max_w(px(440.))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.background)
+                    .text_sm()
+                    .text_color(colors.foreground)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .pb_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Keyboard Shortcuts"),
+                    )
+                    .children(keys)
+                    .child(
+                        div()
+                            .pt_2()
+                            .pb_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Mouse and Trackpad"),
+                    )
+                    .children(gestures)
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child("Press ? or Esc to close"),
+                    ),
+            )
     }
 
     /// The picture, or why there is none.
@@ -271,6 +385,19 @@ impl Preview {
                     .child(Icon::new(icon).size_8())
                     .child(div().text_color(colors.foreground).child(title))
                     .child(div().text_sm().max_w(px(320.)).text_center().child(detail))
+                    .children(settings_link(&self.status).map(|(label, url)| {
+                        // Not a click on the video: nothing to aim at.
+                        div()
+                            .pt_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new("open-settings")
+                                    .outline()
+                                    .small()
+                                    .label(label)
+                                    .on_click(move |_, _, cx| cx.open_url(url)),
+                            )
+                    }))
                     .into_any_element()
             }
         }
@@ -322,9 +449,16 @@ impl Preview {
     }
 }
 
-fn pad_button(id: &'static str, icon: IconName) -> Stateful<Div> {
+/// A round pad button, named `label` in its tooltip and to assistive
+/// technology.
+fn pad_button(id: &'static str, icon: IconName, label: String) -> Stateful<Div> {
+    let label = SharedString::from(label);
+    let tooltip = label.clone();
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .size(px(PAD_CELL))
         .flex()
         .items_center()
@@ -391,7 +525,7 @@ impl Render for Preview {
                     .border_2()
                     .border_color(hsla(0., 0., 1., 0.85))
             }))
-            .when(interactive, |this| {
+            .when(interactive && !self.input.shortcuts, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -402,8 +536,12 @@ impl Render for Preview {
                         .child(self.pad(cx)),
                 )
             })
+            .when(self.input.shortcuts, |this| {
+                this.child(Self::shortcuts(colors, cx))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_video_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll));
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch));
 
         let bar = self.bar(colors, cx);
 
@@ -464,5 +602,33 @@ mod tests {
         assert_eq!(degrees(0.0), "0°");
         assert_eq!(degrees(-1.6), "-2°");
         assert_eq!(degrees(12.5), "13°");
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::super::Status;
+    use super::{CAMERA_PRIVACY, settings_link};
+
+    #[test]
+    fn only_denied_access_offers_the_camera_privacy_settings() {
+        assert_eq!(
+            CAMERA_PRIVACY,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        );
+        assert_eq!(
+            settings_link(&Status::Denied),
+            Some(("Open Privacy Settings", CAMERA_PRIVACY))
+        );
+        for status in [
+            Status::AskingPermission,
+            Status::NoCamera,
+            Status::Starting,
+            Status::Paused("why"),
+            Status::Live,
+            Status::Failed("stuck".into()),
+        ] {
+            assert_eq!(settings_link(&status), None, "{status:?}");
+        }
     }
 }

@@ -2,18 +2,22 @@
 //!
 //! Held input is kept in [`Held`] and combined into one [`Stick`] in
 //! screen terms; a mirrored picture flips it into camera terms. One-shot
-//! input (a click to aim, a scroll step, Home) moves the rig directly. Every
-//! move goes to the camera through the pose keeper.
+//! input (a click to aim, a scroll or pinch step, Home) moves the rig
+//! directly. Every move goes to the camera through the pose keeper.
+//!
+//! [`SHORTCUTS`] lists every key the preview handles, for the overlay
+//! that `?` shows.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use camctl_core::motion::{Stick, Targets, cover_offset, drag_stick, mirror_offset};
+use camctl_core::motion::{Motion, Stick, Targets, cover_offset, drag_stick, mirror_offset};
 use gpui_kit::{
     Bounds, Context, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Task, Window,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Task,
+    Window,
 };
 
 use super::Preview;
@@ -26,8 +30,18 @@ pub(super) const SLOW: f64 = 0.3;
 const DRAG_RADIUS: f64 = 140.0;
 /// Pointer travel, in pixels, that turns a click into a drag.
 const CLICK_SLOP: f64 = 5.0;
+/// Zoom units per line of a scroll wheel.
 const ZOOM_PER_LINE: f64 = 4.0;
+/// Zoom units per pixel of a trackpad scroll.
 const ZOOM_PER_PIXEL: f64 = 0.15;
+/// Degrees of pan per line of sideways scroll, at the widest zoom.
+const PAN_PER_LINE: f64 = 4.0;
+/// Degrees of pan per pixel of sideways trackpad scroll, at the widest
+/// zoom.
+const PAN_PER_PIXEL: f64 = 0.1;
+/// Zoom units per unit of trackpad magnification: a pinch that would
+/// double the size of the picture zooms by this much.
+const ZOOM_PER_PINCH: f64 = 50.0;
 /// How long the click marker stays.
 const MARKER_FOR: Duration = Duration::from_millis(600);
 
@@ -67,6 +81,200 @@ impl MoveKey {
             MoveKey::ZoomIn => stick.zoom_in += 1.0,
             MoveKey::ZoomOut => stick.zoom_in -= 1.0,
         }
+    }
+
+    /// This key's full push on its own, in screen terms: what its pad
+    /// button holds.
+    pub(super) fn stick(self) -> Stick {
+        let mut stick = Stick::default();
+        self.push(&mut stick);
+        stick
+    }
+}
+
+/// What a key does in the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyAction {
+    /// Move while held.
+    Move(MoveKey),
+    /// Aim straight ahead, zoomed out.
+    Home,
+    /// Show or hide the shortcuts.
+    Shortcuts,
+    /// Hide the shortcuts.
+    Close,
+}
+
+impl KeyAction {
+    /// The action for a key, by GPUI's name for it. GPUI names a shifted
+    /// symbol by the symbol it types, so `?` arrives as `?`.
+    pub(super) fn from_key(key: &str) -> Option<KeyAction> {
+        Some(match key {
+            "h" | "0" => KeyAction::Home,
+            "?" => KeyAction::Shortcuts,
+            "escape" => KeyAction::Close,
+            _ => KeyAction::Move(MoveKey::from_key(key)?),
+        })
+    }
+}
+
+/// What a row of the shortcuts is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Binds {
+    /// These keys, by GPUI's names for them, do this.
+    Keys(&'static [&'static str], KeyAction),
+    /// Shift, held with a movement key.
+    Shift,
+}
+
+/// One row of the shortcuts overlay.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shortcut {
+    /// The keys as drawn on keycaps.
+    pub(super) caps: &'static [&'static str],
+    /// The keys in words, for tooltips.
+    pub(super) spoken: &'static str,
+    /// What they do.
+    pub(super) does: &'static str,
+    pub(super) binds: Binds,
+}
+
+/// Every key the preview handles, in the order the overlay lists them.
+pub(super) const SHORTCUTS: &[Shortcut] = &[
+    Shortcut {
+        caps: &["←"],
+        spoken: "Left arrow",
+        does: "Pan left",
+        binds: Binds::Keys(&["left"], KeyAction::Move(MoveKey::Left)),
+    },
+    Shortcut {
+        caps: &["→"],
+        spoken: "Right arrow",
+        does: "Pan right",
+        binds: Binds::Keys(&["right"], KeyAction::Move(MoveKey::Right)),
+    },
+    Shortcut {
+        caps: &["↑"],
+        spoken: "Up arrow",
+        does: "Tilt up",
+        binds: Binds::Keys(&["up"], KeyAction::Move(MoveKey::Up)),
+    },
+    Shortcut {
+        caps: &["↓"],
+        spoken: "Down arrow",
+        does: "Tilt down",
+        binds: Binds::Keys(&["down"], KeyAction::Move(MoveKey::Down)),
+    },
+    Shortcut {
+        caps: &["Shift"],
+        spoken: "Shift",
+        does: "Hold with an arrow to move slowly, for fine framing",
+        binds: Binds::Shift,
+    },
+    Shortcut {
+        caps: &["+"],
+        spoken: "+",
+        does: "Zoom in",
+        binds: Binds::Keys(&["+", "="], KeyAction::Move(MoveKey::ZoomIn)),
+    },
+    Shortcut {
+        caps: &["-"],
+        spoken: "-",
+        does: "Zoom out",
+        binds: Binds::Keys(&["-"], KeyAction::Move(MoveKey::ZoomOut)),
+    },
+    Shortcut {
+        caps: &["H", "0"],
+        spoken: "H or 0",
+        does: "Home: straight ahead, zoomed out",
+        binds: Binds::Keys(&["h", "0"], KeyAction::Home),
+    },
+    Shortcut {
+        caps: &["?"],
+        spoken: "?",
+        does: "Show or hide these shortcuts",
+        binds: Binds::Keys(&["?"], KeyAction::Shortcuts),
+    },
+    Shortcut {
+        caps: &["Esc"],
+        spoken: "Escape",
+        does: "Hide these shortcuts",
+        binds: Binds::Keys(&["escape"], KeyAction::Close),
+    },
+];
+
+/// The mouse and trackpad, listed under the keys: what, and what it does.
+pub(super) const GESTURES: &[(&str, &str)] = &[
+    ("Drag", "Look around, faster the further you drag"),
+    ("Click", "Aim at that point"),
+    ("Scroll or pinch", "Zoom"),
+    ("Scroll sideways", "Pan"),
+];
+
+/// The tooltip for a pad button that does `action`: what it does and its
+/// key, such as "Pan left (Left arrow)".
+pub(super) fn tip(action: KeyAction) -> String {
+    SHORTCUTS
+        .iter()
+        .find(|row| matches!(row.binds, Binds::Keys(_, a) if a == action))
+        .map_or_else(String::new, |row| format!("{} ({})", row.does, row.spoken))
+}
+
+/// What one scroll asks for: degrees to turn right, in view terms (the
+/// camera's sign is applied later), and zoom units.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(super) struct ScrollMove {
+    pub(super) right: f64,
+    pub(super) zoom_in: f64,
+}
+
+/// The move for a scroll of `delta`. Up and down zoom; sideways pans the
+/// way it would scroll a wide picture, so moving two fingers left brings
+/// in what is to the right. A scroll moves along its main axis only, so a
+/// slightly slanted swipe does not do both. Input is given on the
+/// picture, so on a `mirrored` one sideways is flipped. `slow` (Shift)
+/// slows panning, as it does for keys, and panning is finer the more the
+/// picture is magnified (`zoom_factor`).
+pub(super) fn scroll_move(
+    delta: ScrollDelta,
+    mirrored: bool,
+    slow: bool,
+    zoom_factor: f64,
+) -> ScrollMove {
+    let (x, y, pan_per, zoom_per) = match delta {
+        ScrollDelta::Lines(p) => (f64::from(p.x), f64::from(p.y), PAN_PER_LINE, ZOOM_PER_LINE),
+        ScrollDelta::Pixels(p) => (px_f64(p.x), px_f64(p.y), PAN_PER_PIXEL, ZOOM_PER_PIXEL),
+    };
+    if !(x.is_finite() && y.is_finite()) {
+        return ScrollMove::default();
+    }
+    if y.abs() >= x.abs() {
+        return ScrollMove {
+            right: 0.0,
+            zoom_in: y * zoom_per,
+        };
+    }
+    let mut right = -x * pan_per / zoom_factor.max(1.0);
+    if slow {
+        right *= SLOW;
+    }
+    if mirrored {
+        right = -right;
+    }
+    ScrollMove {
+        right,
+        zoom_in: 0.0,
+    }
+}
+
+/// Zoom units for a pinch that magnifies by `delta` (0.1 is 10 percent
+/// larger). Spreading the fingers zooms in.
+pub(super) fn pinch_zoom(delta: f32) -> f64 {
+    let delta = f64::from(delta);
+    if delta.is_finite() {
+        delta * ZOOM_PER_PINCH
+    } else {
+        0.0
     }
 }
 
@@ -153,6 +361,8 @@ pub(super) struct Input {
     marker_task: Option<Task<()>>,
     /// Where the video is in the window, recorded as it is drawn.
     pub(super) video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Whether the keyboard shortcuts are shown over the video.
+    pub(super) shortcuts: bool,
 }
 
 impl Input {
@@ -165,6 +375,7 @@ impl Input {
             marker: None,
             marker_task: None,
             video_bounds: Rc::new(Cell::new(Bounds::default())),
+            shortcuts: false,
         }
     }
 }
@@ -369,17 +580,36 @@ impl Preview {
         cx: &mut Context<Self>,
     ) {
         let modifiers = &event.keystroke.modifiers;
-        if self.keeper.is_asleep() || is_shortcut(*modifiers) {
+        if is_shortcut(*modifiers) {
             return;
         }
-        let raw = event.keystroke.key.as_str();
-        if raw == "h" || raw == "0" {
-            self.home(window, cx);
-            cx.stop_propagation();
+        let Some(action) = KeyAction::from_key(event.keystroke.key.as_str()) else {
             return;
-        }
-        let Some(key) = MoveKey::from_key(raw) else {
-            return;
+        };
+        // The shortcuts can be read while asleep; nothing else works then.
+        let key = match action {
+            KeyAction::Shortcuts => {
+                if !event.is_held {
+                    self.input.shortcuts = !self.input.shortcuts;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            KeyAction::Close => {
+                if self.input.shortcuts {
+                    self.hide_shortcuts(cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            _ if self.keeper.is_asleep() => return,
+            KeyAction::Home => {
+                self.home(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            KeyAction::Move(key) => key,
         };
         cx.stop_propagation();
         if event.is_held {
@@ -387,6 +617,18 @@ impl Preview {
         }
         self.input.held.press_key(key, modifiers.shift);
         self.update_stick(window, cx);
+    }
+
+    /// Show the keyboard shortcuts over the video.
+    pub fn show_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.input.shortcuts = true;
+        cx.notify();
+    }
+
+    /// Hide the keyboard shortcuts.
+    pub(super) fn hide_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.input.shortcuts = false;
+        cx.notify();
     }
 
     pub(super) fn on_key_up(
@@ -495,13 +737,59 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta = match event.delta {
-            ScrollDelta::Lines(p) => f64::from(p.y) * ZOOM_PER_LINE,
-            ScrollDelta::Pixels(p) => px_f64(p.y) * ZOOM_PER_PIXEL,
+        if self.keeper.is_asleep() {
+            return;
+        }
+        let Some(factor) = self.keeper.motion().map(Motion::zoom_factor) else {
+            return;
         };
+        let step = scroll_move(
+            event.delta,
+            self.stream.mirrored,
+            event.modifiers.shift,
+            factor,
+        );
+        if step.zoom_in != 0.0 && self.keeper.can_zoom() {
+            self.zoom_by(step.zoom_in, window, cx);
+            cx.stop_propagation();
+        }
+        if step.right != 0.0 && self.keeper.can_aim() {
+            self.pan_by(step.right, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// A trackpad pinch: spreading the fingers zooms in.
+    pub(super) fn on_pinch(
+        &mut self,
+        event: &PinchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = pinch_zoom(event.delta);
         if delta != 0.0 && self.keeper.can_zoom() && !self.keeper.is_asleep() {
             self.zoom_by(delta, window, cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Turn `right` degrees towards the camera's right (negative for its
+    /// left), tilt unchanged.
+    fn pan_by(&mut self, right: f64, cx: &mut Context<Self>) {
+        let Some(motion) = self.keeper.motion_mut() else {
+            return;
+        };
+        let rig = *motion.rig();
+        let pan = rig.pan + rig.pan_direction.sign() * right;
+        if let Some(aim) = motion.aim(pan, rig.tilt) {
+            self.send(
+                Targets {
+                    pan_tilt: Some(aim),
+                    zoom: None,
+                },
+                cx,
+            );
+            cx.notify();
         }
     }
 
@@ -520,9 +808,12 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use camctl_core::motion::Stick;
-    use gpui_kit::{point, px};
+    use gpui_kit::{ScrollDelta, point, px};
 
-    use super::{Held, MoveKey, Press, SLOW};
+    use super::{
+        Binds, Held, KeyAction, MoveKey, PAN_PER_LINE, PAN_PER_PIXEL, Press, SHORTCUTS, SLOW,
+        ScrollMove, ZOOM_PER_LINE, ZOOM_PER_PINCH, ZOOM_PER_PIXEL, pinch_zoom, scroll_move, tip,
+    };
 
     fn stick(right: f64, up: f64, zoom_in: f64) -> Stick {
         Stick { right, up, zoom_in }
@@ -634,5 +925,219 @@ mod tests {
         held.press_key(MoveKey::Up, false);
         held.release_keys();
         assert_eq!(held.screen_stick(), Stick::default());
+    }
+
+    #[test]
+    fn the_preview_handles_moves_home_and_the_shortcuts_keys() {
+        let cases = [
+            ("left", Some(KeyAction::Move(MoveKey::Left))),
+            ("=", Some(KeyAction::Move(MoveKey::ZoomIn))),
+            ("-", Some(KeyAction::Move(MoveKey::ZoomOut))),
+            ("h", Some(KeyAction::Home)),
+            ("0", Some(KeyAction::Home)),
+            ("?", Some(KeyAction::Shortcuts)),
+            ("escape", Some(KeyAction::Close)),
+            ("/", None),
+            ("a", None),
+            ("H", None),
+        ];
+        for (key, want) in cases {
+            assert_eq!(KeyAction::from_key(key), want, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn every_key_in_the_shortcuts_does_what_its_row_says() {
+        for row in SHORTCUTS {
+            if let Binds::Keys(keys, action) = row.binds {
+                assert!(!keys.is_empty(), "{:?} names no key", row.does);
+                assert!(!row.caps.is_empty(), "{:?} shows no key", row.does);
+                for key in keys {
+                    assert_eq!(KeyAction::from_key(key), Some(action), "{key:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_the_preview_handles_is_in_the_shortcuts() {
+        let named = [
+            "left",
+            "right",
+            "up",
+            "down",
+            "escape",
+            "enter",
+            "space",
+            "tab",
+            "backspace",
+            "delete",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+        ];
+        let printable = (b' '..=b'~').map(|c| char::from(c).to_string());
+        for key in named.into_iter().map(str::to_owned).chain(printable) {
+            if KeyAction::from_key(&key).is_some() {
+                assert!(
+                    SHORTCUTS.iter().any(
+                        |row| matches!(row.binds, Binds::Keys(keys, _) if keys.contains(&key.as_str()))
+                    ),
+                    "{key:?} is handled but not listed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_shortcuts_say_shift_is_for_fine_moves() {
+        let shift = SHORTCUTS
+            .iter()
+            .find(|row| matches!(row.binds, Binds::Shift))
+            .expect("a Shift row");
+        assert_eq!(shift.caps, ["Shift"]);
+    }
+
+    #[test]
+    fn pad_tips_name_the_move_and_its_key() {
+        let cases = [
+            (KeyAction::Move(MoveKey::Left), "Pan left (Left arrow)"),
+            (KeyAction::Move(MoveKey::Right), "Pan right (Right arrow)"),
+            (KeyAction::Move(MoveKey::Up), "Tilt up (Up arrow)"),
+            (KeyAction::Move(MoveKey::Down), "Tilt down (Down arrow)"),
+            (KeyAction::Move(MoveKey::ZoomIn), "Zoom in (+)"),
+            (KeyAction::Move(MoveKey::ZoomOut), "Zoom out (-)"),
+            (KeyAction::Home, "Home: straight ahead, zoomed out (H or 0)"),
+        ];
+        for (action, want) in cases {
+            assert_eq!(tip(action), want, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_pad_button_pushes_like_its_key() {
+        for key in [
+            MoveKey::Left,
+            MoveKey::Right,
+            MoveKey::Up,
+            MoveKey::Down,
+            MoveKey::ZoomIn,
+            MoveKey::ZoomOut,
+        ] {
+            let mut held = Held::default();
+            held.press_key(key, false);
+            assert_eq!(key.stick(), held.screen_stick(), "{key:?}");
+        }
+    }
+
+    fn pixels(x: f32, y: f32) -> ScrollDelta {
+        ScrollDelta::Pixels(point(px(x), px(y)))
+    }
+
+    fn lines(x: f32, y: f32) -> ScrollDelta {
+        ScrollDelta::Lines(point(x, y))
+    }
+
+    fn scroll(right: f64, zoom_in: f64) -> ScrollMove {
+        ScrollMove { right, zoom_in }
+    }
+
+    #[test]
+    fn scrolling_up_or_down_zooms() {
+        assert_eq!(
+            scroll_move(pixels(0.0, 10.0), false, false, 1.0),
+            scroll(0.0, 10.0 * ZOOM_PER_PIXEL)
+        );
+        assert_eq!(
+            scroll_move(lines(0.0, -1.0), false, false, 1.0),
+            scroll(0.0, -ZOOM_PER_LINE)
+        );
+    }
+
+    #[test]
+    fn scrolling_sideways_pans_like_a_wide_picture() {
+        // Content follows the fingers: moving them left brings in what is
+        // to the right, so the camera turns right.
+        assert_eq!(
+            scroll_move(pixels(-10.0, 0.0), false, false, 1.0),
+            scroll(10.0 * PAN_PER_PIXEL, 0.0)
+        );
+        assert_eq!(
+            scroll_move(lines(1.0, 0.0), false, false, 1.0),
+            scroll(-PAN_PER_LINE, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_scroll_moves_only_along_its_main_axis() {
+        assert_eq!(
+            scroll_move(pixels(-10.0, 3.0), false, false, 1.0),
+            scroll(10.0 * PAN_PER_PIXEL, 0.0)
+        );
+        assert_eq!(
+            scroll_move(pixels(-3.0, 10.0), false, false, 1.0),
+            scroll(0.0, 10.0 * ZOOM_PER_PIXEL)
+        );
+        assert_eq!(
+            scroll_move(pixels(4.0, 4.0), false, false, 1.0),
+            scroll(0.0, 4.0 * ZOOM_PER_PIXEL),
+            "a tie zooms, as a plain wheel does"
+        );
+    }
+
+    #[test]
+    fn sideways_scrolling_follows_the_mirrored_picture() {
+        assert_eq!(
+            scroll_move(pixels(-10.0, 0.0), true, false, 1.0),
+            scroll(-10.0 * PAN_PER_PIXEL, 0.0)
+        );
+        assert_eq!(
+            scroll_move(pixels(0.0, 10.0), true, false, 1.0),
+            scroll(0.0, 10.0 * ZOOM_PER_PIXEL),
+            "zoom is the same either way"
+        );
+    }
+
+    #[test]
+    fn shift_slows_scroll_panning_but_not_zoom() {
+        assert_eq!(
+            scroll_move(pixels(-10.0, 0.0), false, true, 1.0),
+            scroll(10.0 * PAN_PER_PIXEL * SLOW, 0.0)
+        );
+        assert_eq!(
+            scroll_move(pixels(0.0, 10.0), false, true, 1.0),
+            scroll(0.0, 10.0 * ZOOM_PER_PIXEL)
+        );
+    }
+
+    #[test]
+    fn scroll_panning_is_finer_when_zoomed_in() {
+        assert_eq!(
+            scroll_move(pixels(-10.0, 0.0), false, false, 2.0),
+            scroll(5.0 * PAN_PER_PIXEL, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_scroll_that_is_not_a_number_does_nothing() {
+        assert_eq!(
+            scroll_move(pixels(f32::NAN, 0.0), false, false, 1.0),
+            scroll(0.0, 0.0)
+        );
+        assert_eq!(
+            scroll_move(pixels(-10.0, 0.0), false, false, 0.0),
+            scroll(10.0 * PAN_PER_PIXEL, 0.0),
+            "a zoom factor below 1 counts as 1"
+        );
+    }
+
+    #[test]
+    fn pinching_out_zooms_in() {
+        // Exact in f32, so the widening to f64 adds nothing.
+        assert!((pinch_zoom(0.125) - 0.125 * ZOOM_PER_PINCH).abs() < 1e-9);
+        assert!((pinch_zoom(-0.25) + 0.25 * ZOOM_PER_PINCH).abs() < 1e-9);
+        assert!(pinch_zoom(f32::NAN).abs() < f64::EPSILON, "not a number");
+        assert!(pinch_zoom(f32::INFINITY).abs() < f64::EPSILON, "infinite");
     }
 }

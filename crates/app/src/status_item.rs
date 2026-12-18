@@ -41,6 +41,8 @@ pub enum StatusEvent {
     /// Close the camera and open it afresh, for when it has stopped
     /// answering.
     Reconnect,
+    /// Show the preview with its keyboard shortcuts over the video.
+    ShowShortcuts,
     Quit,
 }
 
@@ -118,6 +120,12 @@ define_class!(
         #[unsafe(method(reconnect:))]
         fn reconnect(&self, _sender: Option<&AnyObject>) {
             self.send(StatusEvent::Reconnect);
+        }
+
+        // SAFETY: as above.
+        #[unsafe(method(showShortcuts:))]
+        fn show_shortcuts(&self, _sender: Option<&AnyObject>) {
+            self.send(StatusEvent::ShowShortcuts);
         }
 
         // SAFETY: as above.
@@ -571,6 +579,13 @@ pub fn install(mtm: MainThreadMarker, tx: UnboundedSender<StatusEvent>) -> Statu
         &target,
     );
     menu.addItem(&login);
+    menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Keyboard Shortcuts"),
+        sel!(showShortcuts:),
+        ns_string!("?"),
+        &target,
+    ));
     menu.addItem(&menu_item(
         mtm,
         ns_string!("Open Log\u{2026}"),
