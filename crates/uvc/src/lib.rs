@@ -7,6 +7,8 @@
 mod camera;
 mod control;
 mod descriptor;
+mod modes;
+mod text;
 mod transport;
 mod value;
 
@@ -16,5 +18,7 @@ pub use descriptor::{
     CameraTerminal, ControlBitmap, ExtensionUnit, Format, FormatKind, Frame, FrameIntervals,
     ParseError, ProcessingUnit, Topology, parse_configuration,
 };
+pub use modes::{AeMode, PowerLineFrequency};
+pub use text::{ParseValueError, ValueDisplay, accepted_forms};
 pub use transport::{Request, RequestCode, Transport, TransportError};
 pub use value::{ARC_SECONDS_PER_DEGREE, Value, ValueError};

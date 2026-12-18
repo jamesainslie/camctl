@@ -51,6 +51,10 @@ pub enum ValueError {
     BadDegrees(String),
     #[error("expected {expected} bytes, got {got}")]
     Short { expected: u16, got: usize },
+    /// A number that is not an anti-flicker code (0 off, 1 50 Hz, 2 60 Hz,
+    /// 3 auto); see [`crate::PowerLineFrequency`].
+    #[error("{0} is not an anti-flicker code (0 off, 1 50 Hz, 2 60 Hz, 3 auto)")]
+    NotAPowerLineFrequency(i64),
 }
 
 impl Value {
